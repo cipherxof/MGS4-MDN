@@ -35,10 +35,10 @@ def find_texture_file(textures_path, strcode):
 def game_to_blender(position):
     return mathutils.Vector((position[0], 0.0 - position[2], position[1]))
 
-def create_armature(bones, name="MDN_Armature"):
+def create_armature(bones, collection, name="MDN_Armature"):
     armature = bpy.data.armatures.new(name)
     armature_obj = bpy.data.objects.new(name, armature)
-    bpy.context.collection.objects.link(armature_obj)
+    collection.objects.link(armature_obj)
    
     bpy.context.view_layer.objects.active = armature_obj
     bpy.ops.object.mode_set(mode='EDIT')
@@ -288,6 +288,8 @@ class ImportMDN(Operator, ImportHelper):
         little_endian = is_little_endian(data)
         reader = BinaryReader(data, little_endian)
         header = MDN_Header.read(reader)
+        if little_endian:       # these two are big-endian in both games
+            header.filename = int.from_bytes(data[4:8], 'big')
         
         # Read all data structures first
         reader.seek(header.boneOffset)
@@ -314,10 +316,15 @@ class ImportMDN(Operator, ImportHelper):
         reader.seek(header.faceOffset)
         faces = [MDN_Face.read(reader) for _ in range(header.numFace)]
         
+        # Everything of this file goes into a collection, which also keeps what belongs to the whole model
+        collection = bpy.data.collections.new(os.path.splitext(os.path.basename(filepath))[0])
+        collection["mdn_textureSet"] = f"{header.filename:06X}"
+        context.scene.collection.children.link(collection)
+
         # Create armature first if we have bones
         armature_obj = None
         if bones:
-            armature_obj, bone_data = create_armature(bones)
+            armature_obj, bone_data = create_armature(bones, collection)
             
         # A material that the file draws in several ways becomes one Blender material for each way
         b_materials = {}
@@ -335,7 +342,7 @@ class ImportMDN(Operator, ImportHelper):
             empty_obj.empty_display_type = 'CUBE'
             empty_obj["mdn_index"] = idx
             empty_obj["mdn_groupFlag"] = f"{group.flag:X}"
-            bpy.context.collection.objects.link(empty_obj)
+            collection.objects.link(empty_obj)
             group_objects[idx] = empty_obj
         
         # Set up group hierarchy
@@ -355,7 +362,7 @@ class ImportMDN(Operator, ImportHelper):
             mesh_data = bpy.data.meshes.new(name=mesh_name)
             mesh_obj = bpy.data.objects.new(mesh_name, mesh_data)
             mesh_obj["mdn_meshFlag"] = f"{mdn_mesh.flag:08X}"
-            bpy.context.collection.objects.link(mesh_obj)
+            collection.objects.link(mesh_obj)
             
             vertex_def = vertex_defs[mdn_mesh.vertexDefIdx]
             elements = read_vertex_elements(

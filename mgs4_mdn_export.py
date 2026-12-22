@@ -143,8 +143,17 @@ def collect_groups(meshes, armature_obj=None):
         for bone in armature_obj.data.bones:
             bone_strcodes.add(strcode_from_name(bone.name))
 
+    # The groups that stand next to the exported meshes, and all groups above these meshes
+    collections = {collection for mesh_obj in meshes for collection in mesh_obj.users_collection}
+    used = set()
+    for mesh_obj in meshes:
+        parent = mesh_obj.parent
+        while parent:
+            used.add(parent)
+            parent = parent.parent
     group_objects = [obj for obj in bpy.context.scene.objects
-                     if obj.type == 'EMPTY' and obj.name.startswith("MeshGroup_")]
+                     if obj.type == 'EMPTY' and obj.name.startswith("MeshGroup_")
+                     and (obj in used or collections.intersection(obj.users_collection))]
     group_objects.sort(key=lambda obj: obj.get("mdn_index", len(group_objects)))
 
     for group_obj in group_objects:
@@ -589,12 +598,27 @@ class ExportMDN(Operator, ExportHelper):
         default='PS3',
     )
 
+    texture_set: StringProperty(
+        name="Texture Set",
+        description="Name or hash of the TXN file that holds the textures. "
+                    "Empty: the one of the imported model, or the name of the exported file",
+    )
+
     recalculate_tangents: BoolProperty(
         name="Recalculate Tangents",
         description="Calculate the tangents from the UVs. "
                     "Off: only where the imported model has none. Turn it on after you have changed UVs",
         default=False,
     )
+
+    def get_texture_set(self, meshes, filepath):
+        if self.texture_set:
+            return strcode_from_name(self.texture_set)
+        for mesh_obj in meshes:
+            for collection in mesh_obj.users_collection:
+                if "mdn_textureSet" in collection:
+                    return flag_from_property(collection, "mdn_textureSet", 0)
+        return strcode(os.path.splitext(os.path.basename(filepath))[0])
 
     def write_mdn(self, context, filepath):
         native = self.platform == 'NATIVE'
@@ -666,7 +690,7 @@ class ExportMDN(Operator, ExportHelper):
         # Initialize header
         header = MDN_Header()
         header.magic = 0x4D444E20  # 'MDN '
-        header.filename = strcode(os.path.splitext(os.path.basename(filepath))[0])
+        header.filename = self.get_texture_set(meshes, filepath)
         header.numBones = len(bones)
         header.numGroups = len(groups)
         header.numMesh = len(meshes)
