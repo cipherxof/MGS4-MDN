@@ -719,6 +719,10 @@ def flag_from_property(owner, name, default):
         return default
     return int(value, 16) if isinstance(value, str) else int(value) & 0xFFFFFFFF
 
+def game_to_blender_array(v):
+    """Rows of (x, y, z): the game has Y up, Blender Z."""
+    return np.stack([v[:, 0], -v[:, 2], v[:, 1]], 1)
+
 def blender_to_game_array(v):
     return np.stack([v[:, 0], v[:, 2], -v[:, 1]], 1)
 

@@ -21,7 +21,19 @@ bl_info = {
 MODEL_EXPORT_SCALE = 1.0
 
 def blender_to_game(vector):
-    return mathutils.Vector((vector.x, vector.z, -vector.y))
+    return mathutils.Vector((vector.x, vector.z, 0.0 - vector.y))       # never -0.0
+
+def faces_against_normals(mesh_obj):
+    """Version 1.0 also imported faces inside out. New meshes and new imports have them the right way."""
+    if "mdn_meshFlag" in mesh_obj:
+        return False
+    mesh = mesh_obj.data
+    faces = np.empty(len(mesh.polygons) * 3, dtype=np.float32)
+    mesh.polygons.foreach_get('normal', faces)
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_start', starts)
+    agreement = np.sign((faces.reshape(-1, 3) * get_corner_normals(mesh)[starts]).sum(1))
+    return agreement.sum() < 0
 
 def get_vertex_weights(vertex, vertex_groups, bone_name_to_idx):
     weights = []
@@ -136,8 +148,8 @@ def collect_bones(armature_obj):
         mdn_bone.parent = 0xFFFFFFFF
         mdn_bone.pad = 0
        
-        head = bone.head_local
-        tail = bone.tail_local
+        head = blender_to_game(armature_obj.matrix_world @ bone.head_local)
+        tail = blender_to_game(armature_obj.matrix_world @ bone.tail_local)
        
         mdn_bone.worldPos = [head.x, head.y, head.z, 1.0]
         mdn_bone.parentPos = [tail.x, tail.y, tail.z, 1.0]
@@ -169,7 +181,7 @@ def collect_bones(armature_obj):
             parent_idx = bone_name_to_idx[bone.parent.name]
             bones[idx].parent = parent_idx
            
-            parent_world_pos = armature_obj.matrix_world @ bone.parent.head_local
+            parent_world_pos = blender_to_game(armature_obj.matrix_world @ bone.parent.head_local)
             bones[idx].parentPos = [
                 parent_world_pos.x,
                 parent_world_pos.y,
@@ -453,7 +465,7 @@ class MeshData:
             self.tangents = blender_to_game_array(normalize_rows(total).astype(np.float32))
 
         self.set_weights(mesh_obj, bone_name_to_idx)
-        self.set_faces(mesh_obj, corner_to_vertex)
+        self.set_faces(mesh_obj, corner_to_vertex, np.linalg.det(matrix[:3, :3]) < 0)
 
         self.min = [0.0] * 3
         self.max = [0.0] * 3
@@ -473,7 +485,7 @@ class MeshData:
         self.weights = (np.array([values for values, _ in weights]) * 255).astype(np.uint8)
         self.bones = np.array([indices for _, indices in weights], dtype=np.uint8)
 
-    def set_faces(self, mesh_obj, corner_to_vertex):
+    def set_faces(self, mesh_obj, corner_to_vertex, mirrored):
         """self.faces: (material slot, rows of three vertices), in the order of the slots"""
         mesh = mesh_obj.data
         count = len(mesh.loop_triangles)
@@ -483,6 +495,9 @@ class MeshData:
         mesh.loop_triangles.foreach_get('material_index', slots)
         triangles = corner_to_vertex[corners].reshape(-1, 3)
 
+        # The front of a face is the other way round in the game
+        if mirrored == faces_against_normals(mesh_obj):
+            triangles = triangles[:, [0, 2, 1]]
         self.faces = [(slot, triangles[slots == slot]) for slot in np.unique(slots).tolist()]
 
     def vertex_definition(self, offset):

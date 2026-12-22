@@ -32,6 +32,9 @@ def find_texture_file(textures_path, strcode):
     print(f"Warning: could not find texture {strcode:08x}.dds")
     return tex_path
 
+def game_to_blender(position):
+    return mathutils.Vector((position[0], 0.0 - position[2], position[1]))
+
 def create_armature(bones, name="MDN_Armature"):
     armature = bpy.data.armatures.new(name)
     armature_obj = bpy.data.objects.new(name, armature)
@@ -49,12 +52,12 @@ def create_armature(bones, name="MDN_Armature"):
         bone_list[idx] = edit_bone
         edit_bone["bone_table_index"] = idx
 
-        pos = mathutils.Vector(mdn_bone.worldPos[:3])
+        pos = game_to_blender(mdn_bone.worldPos)
 
         edit_bone.head = pos
 
         if mdn_bone.parent >= 0 and mdn_bone.parent < len(bones):
-            parent_pos = mathutils.Vector(bones[mdn_bone.parent].worldPos[:3])
+            parent_pos = game_to_blender(bones[mdn_bone.parent].worldPos)
             if (parent_pos - pos).length < 0.001:
                 edit_bone.tail = pos + mathutils.Vector((0, 0, 0.1))
             else:
@@ -185,6 +188,7 @@ def create_material(material, textures, base_path, index, face_type):
         (material.normalIndex, "Normal", 1, "Normal"),
         (material.specularIndex, "Specular", 2, "Specular IOR Level")
     ][:material.textureCount]
+    b_material.use_backface_culling = not face_type & MDN_FaceType.TWO_SIDED
     
     for tex_idx, tex_type, y_offset, input_name in texture_slots:
         if tex_idx >= 0 and tex_idx < len(textures):
@@ -242,7 +246,7 @@ def create_material(material, textures, base_path, index, face_type):
     return b_material
 
 def read_triangles(data, start, face, num_vertices):
-    """Rows of three vertex numbers"""
+    """Rows of three vertex numbers, turned so that the front is where Blender expects it."""
     indices = np.frombuffer(data, '>u2', face.count, start).astype(np.int32)
 
     triangles = indices[:len(indices) // 3 * 3].reshape(-1, 3)
@@ -250,15 +254,15 @@ def read_triangles(data, start, face, num_vertices):
     usable = (a != b) & (b != c) & (a != c) & (triangles.max(axis=1, initial=0) < num_vertices)
     if not usable.all():
         print(f"Warning: left out {np.count_nonzero(~usable)} triangles without an area")
-    return triangles[usable]
+    return triangles[usable][:, [0, 2, 1]]
 
 def set_vertex_vectors(mesh, name, vectors):
     attribute = mesh.attributes.new(name, 'FLOAT_VECTOR', 'POINT')
-    attribute.data.foreach_set('vector', vectors.ravel())
+    attribute.data.foreach_set('vector', game_to_blender_array(vectors).ravel())
 
 def fill_mesh(mesh, elements, triangles, slots):
     """triangles: rows of vertex numbers, slots: the material slot of each"""
-    mesh.from_pydata(elements[MDN_Definition.POSITION].tolist(), [], triangles.tolist())
+    mesh.from_pydata(game_to_blender_array(elements[MDN_Definition.POSITION]).tolist(), [], triangles.tolist())
     mesh.polygons.foreach_set('material_index', slots)
     mesh.polygons.foreach_set('use_smooth', np.ones(len(triangles), dtype=bool))
     corners = triangles.ravel()
@@ -268,7 +272,7 @@ def fill_mesh(mesh, elements, triangles, slots):
         if bpy.app.version >= (4, 5, 0):
             set_vertex_vectors(mesh, "custom_normal", normals)     # kept exactly
         else:
-            mesh.normals_split_custom_set_from_vertices(normals.tolist())
+            mesh.normals_split_custom_set_from_vertices(game_to_blender_array(normals).tolist())
 
     for i in range(6):
         uvs = elements.get(MDN_Definition.TEXTURE00 + i)
