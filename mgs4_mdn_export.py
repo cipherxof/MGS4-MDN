@@ -81,7 +81,7 @@ def get_vertex_weights(vertex, vertex_groups, bone_name_to_idx):
 
 def create_skin_data(mesh_obj, bone_name_to_idx, max_bones=32):
     skin = MDN_Skin()
-    skin.unknown = 4
+    skin.influences = 4
     skin.nullBytes = 0
     
     skinned_names = mesh_obj.get("skinned_bones", [])

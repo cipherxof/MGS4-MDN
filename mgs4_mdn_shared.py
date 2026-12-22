@@ -357,16 +357,11 @@ class MDN_Group:
 
     @classmethod
     def read(cls, reader):
-        cls.strcode = reader.read_uint32()
-        cls.flag = reader.read_uint32()
-        cls.parent = reader.read_uint32()
-        cls.pad = reader.read_uint32()
-
         return cls(
-            strcode=cls.strcode,
-            flag=cls.flag ,
-            parent=cls.parent,
-            pad=cls.pad
+            strcode=reader.read_uint32(),
+            flag=reader.read_uint32(),
+            parent=reader.read_uint32(),
+            pad=reader.read_uint32()
         )
 
     def write(self, writer):
@@ -670,7 +665,9 @@ class MDN_Bone:
 
 @dataclass
 class MDN_Skin:
-    unknown: int = 0
+    """The bones that a mesh uses. The bone numbers of its vertices are places in this list."""
+    pad: int = 0
+    influences: int = 0     # most bones that share one vertex
     count: int = 0
     nullBytes: int = 0
     boneId: List[int] = None
@@ -682,14 +679,16 @@ class MDN_Skin:
     @classmethod
     def read(cls, reader):
         skin = cls()
-        skin.unknown = reader.read_uint32()
+        skin.pad = reader.read_uint16()
+        skin.influences = reader.read_uint16()
         skin.count = reader.read_uint16()
         skin.nullBytes = reader.read_uint16()
         skin.boneId = [reader.read_uint8() for _ in range(32)]
         return skin
 
     def write(self, writer):
-        writer.write_uint32(self.unknown)
+        writer.write_uint16(self.pad)
+        writer.write_uint16(self.influences)
         writer.write_uint16(self.count)
         writer.write_uint16(self.nullBytes)
         for bone_id in self.boneId:
