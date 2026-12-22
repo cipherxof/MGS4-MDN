@@ -1,4 +1,5 @@
 import os
+import re
 import bpy
 import bmesh
 import mathutils
@@ -215,51 +216,28 @@ def collect_groups(meshes, armature_obj=None):
         for bone in armature_obj.data.bones:
             bone_strcodes.add(strcode_from_name(bone.name))
 
-    for mesh_obj in bpy.context.scene.objects:
-        if mesh_obj.type == 'EMPTY' and mesh_obj.name.startswith("MeshGroup_"):
-            try:
-                strcode_str = mesh_obj.name.split("_")[1]
-                strcode = strcode_from_name(strcode_str)
-                
-                if strcode in bone_strcodes:
-                    continue
-                
-                group = MDN_Group()
-                group.strcode = strcode
-                group.flag = 0
-                group.parent = 0xFFFFFFFF
-                group.pad = 0
-                
-                groups.append(group)
-                group_name_to_idx[mesh_obj.name] = len(groups) - 1
-                
-            except ValueError:
-                print(f"Warning: Invalid mesh group name format: {mesh_obj.name}")
-                continue
+    group_objects = [obj for obj in bpy.context.scene.objects
+                     if obj.type == 'EMPTY' and obj.name.startswith("MeshGroup_")]
+    group_objects.sort(key=lambda obj: obj.get("mdn_index", len(group_objects)))
+
+    for group_obj in group_objects:
+        strcode = strcode_from_name(group_obj.name.split("_")[1])
+        if strcode in bone_strcodes and "mdn_index" not in group_obj:
+            continue
+        
+        groups.append(MDN_Group(strcode=strcode, flag=flag_from_property(group_obj, "mdn_groupFlag", 0),
+                                parent=0xFFFFFFFF, pad=0))
+        group_name_to_idx[group_obj.name] = len(groups) - 1
     
-    for mesh_obj in bpy.context.scene.objects:
-        if mesh_obj.type == 'EMPTY' and mesh_obj.name.startswith("MeshGroup_"):
-            if mesh_obj.name in group_name_to_idx:
-                group_idx = group_name_to_idx[mesh_obj.name]
-                
-                if (mesh_obj.parent and mesh_obj.parent.type == 'EMPTY' and 
-                    mesh_obj.parent.name.startswith("MeshGroup_") and 
-                    mesh_obj.parent.name in group_name_to_idx):
-                    groups[group_idx].parent = group_name_to_idx[mesh_obj.parent.name]
+    for group_obj in group_objects:
+        if group_obj.name in group_name_to_idx and group_obj.parent and group_obj.parent.name in group_name_to_idx:
+            groups[group_name_to_idx[group_obj.name]].parent = group_name_to_idx[group_obj.parent.name]
     
     for mesh_obj in meshes:
         if mesh_obj.parent and mesh_obj.parent.type == 'EMPTY' and mesh_obj.parent.name.startswith("MeshGroup_"):
             if mesh_obj.parent.name in group_name_to_idx:
                 mesh_to_group[mesh_obj] = group_name_to_idx[mesh_obj.parent.name]
                 
-                current_parent = mesh_obj.parent
-                while (current_parent and current_parent.type == 'EMPTY' and 
-                       current_parent.name.startswith("MeshGroup_") and 
-                       current_parent.name in group_name_to_idx):
-
-                    if current_parent.name not in [vg.name for vg in mesh_obj.vertex_groups]:
-                        mesh_obj.vertex_groups.new(name=current_parent.name)
-                    current_parent = current_parent.parent
     
     if not groups:
         default_group = MDN_Group()
@@ -317,20 +295,6 @@ def calculate_vertex_offset(previous_meshes):
 
     return offset
 
-def get_face_material_indices(mesh_obj, material_lookup):
-    material_indices = []
-    if not mesh_obj.material_slots:
-        return [0]
-        
-    for slot in mesh_obj.material_slots:
-        if slot.material and slot.material.name in material_lookup:
-            material_indices.append(material_lookup[slot.material.name])
-        else:
-            print(f"Warning: Material {slot.material.name if slot.material else 'None'} not found in lookup")
-            material_indices.append(0)
-    
-    return material_indices if material_indices else [0]
-
 def calculate_face_counts(mesh_obj):
     if not mesh_obj.data.loop_triangles:
         mesh_obj.data.calc_loop_triangles()
@@ -344,120 +308,95 @@ def calculate_face_counts(mesh_obj):
     
     return [(mat_idx, count * 3) for mat_idx, count in material_counts.items()]
 
-def process_material_nodes(material, mdn_material, textures, texture_lookup):
+def get_material_textures(material):
+    """The hash of the texture in each slot, None for an empty one."""
+    slots = [material.get(prop) for _, prop in TEXTURE_SLOTS]
+    if "mdn_textureCount" in material:      # version 1.0 filled the unused slots too
+        slots = [strcode if i < material["mdn_textureCount"] else None for i, strcode in enumerate(slots)]
     if not material.use_nodes:
-        return
-        
-    princ_bsdf = None
-    normal_map_node = None
+        return slots
+
+    def image_strcode(node_input):
+        if not node_input.is_linked:
+            return None
+        node = node_input.links[0].from_node
+        if node.type == 'NORMAL_MAP':
+            return image_strcode(node.inputs['Color'])
+        if node.type != 'TEX_IMAGE' or not node.image:
+            return None
+        return strcode_from_name(os.path.splitext(os.path.basename(node.image.filepath))[0])
+
+    # What is connected in the material wins over the properties
     for node in material.node_tree.nodes:
         if node.type == 'BSDF_PRINCIPLED':
-            princ_bsdf = node
-        elif node.type == 'NORMAL_MAP':
-            normal_map_node = node
-            
-    if not princ_bsdf:
-        return
+            for slot, name in enumerate(('Base Color', 'Normal', 'Specular IOR Level')):
+                strcode = image_strcode(node.inputs[name])
+                if strcode is not None:
+                    slots[slot] = strcode
+            break
+    return slots
 
-    used_textures = set()
+def create_material(material):
+    """MDN_Material of a Blender material, without the texture numbers"""
+    mdn_material = create_default_material(material)
+    mdn_material.flag = flag_from_property(material, "mdn_flag", mdn_material.flag)
+    mdn_material.colorCount = material.get("mdn_colorCount", mdn_material.colorCount)
 
-    def process_texture_strcode(strcode):
-        if strcode is None:
-            return -1
-            
-        used_textures.add(strcode)
-        
-        if strcode in texture_lookup:
-            return texture_lookup[strcode]
-            
-        mdn_texture = MDN_Texture()
-        mdn_texture.strcode = strcode
-        mdn_texture.flag = 0
-        mdn_texture.scaleU = 1.0
-        mdn_texture.scaleV = 1.0
-        mdn_texture.posU = 0.0
-        mdn_texture.posV = 0.0
-        mdn_texture.pad = [0, 0]
-        
-        textures.append(mdn_texture)
-        tex_idx = len(textures) - 1
-        texture_lookup[strcode] = tex_idx
-        return tex_idx
+    principled = None
+    if material.use_nodes:
+        principled = next((n for n in material.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if principled:
+        mdn_material.diffuse_color = (*principled.inputs['Base Color'].default_value[:3],
+                                      principled.inputs['Alpha'].default_value)
+        mdn_material.specular_color = (principled.inputs['Specular IOR Level'].default_value,
+                                       principled.inputs['Metallic'].default_value,
+                                       principled.inputs['Roughness'].default_value, 1.0)
+    for field in COLOR_FIELDS:
+        if "mdn_" + field in material:
+            setattr(mdn_material, field, tuple(material["mdn_" + field]))
+    return mdn_material
 
-    for node_input in princ_bsdf.inputs:
-        if node_input.is_linked:
-            from_node = node_input.links[0].from_node
-            if from_node.type == 'TEX_IMAGE' and from_node.image:
-                try:
-                    tex_name = os.path.splitext(os.path.basename(from_node.image.filepath))[0]
-                    strcode = strcode_from_name(tex_name)
+class MaterialTable:
+    """The materials and textures of a model. Blender materials that only differ in how their faces are drawn
+    are one material in the file."""
 
-                    input_name = node_input.name.lower()
-                    if input_name == 'base color':
-                        mdn_material.diffuseIndex = process_texture_strcode(strcode)
-                    elif input_name == 'specular ior level':
-                        mdn_material.specularIndex = process_texture_strcode(strcode)
-                        
-                except ValueError:
-                    print(f"Warning: Texture name '{from_node.image.name}' is not a valid hex value")
-    
-    if normal_map_node and normal_map_node.inputs['Color'].is_linked:
-        from_node = normal_map_node.inputs['Color'].links[0].from_node
-        if from_node.type == 'TEX_IMAGE' and from_node.image:
-            try:
-                tex_name = os.path.splitext(os.path.basename(from_node.image.filepath))[0]
-                strcode = strcode_from_name(tex_name)
-                mdn_material.normalIndex = process_texture_strcode(strcode)
-            except ValueError:
-                print(f"Warning: Normal texture name '{from_node.image.name}' is not a valid hex value")
+    def __init__(self, meshes):
+        found = []
+        for mesh_obj in meshes:
+            for slot in mesh_obj.material_slots:
+                if slot.material and slot.material not in found:
+                    found.append(slot.material)
+        found.sort(key=lambda material: material.get("mdn_index", len(found) + 0xFFFF))
 
-    if "mdn_diffuse_color" in material:
-        mdn_material.diffuse_color = tuple(material["mdn_diffuse_color"])
-    else:
-        mdn_material.diffuse_color = (
-            princ_bsdf.inputs['Base Color'].default_value[0],
-            princ_bsdf.inputs['Base Color'].default_value[1],
-            princ_bsdf.inputs['Base Color'].default_value[2],
-            princ_bsdf.inputs['Alpha'].default_value
-        )
-    
-    if "mdn_specular_color" in material:
-        mdn_material.specular_color = tuple(material["mdn_specular_color"])
-    else:
-        mdn_material.specular_color = (
-            princ_bsdf.inputs['Specular IOR Level'].default_value,
-            princ_bsdf.inputs['Metallic'].default_value,
-            princ_bsdf.inputs['Roughness'].default_value,
-            1.0
-        )
-    
-    # Temporary fix until we know how to process these
-    if "mdn_filterTexture" in material:
-        mdn_material.filterIndex = process_texture_strcode(material["mdn_filterTexture"])
-    if "mdn_ambientTexture" in material:
-        mdn_material.ambientIndex = process_texture_strcode(material["mdn_ambientTexture"])
-    if "mdn_specGradientTexture" in material:
-        mdn_material.specGradientIndex = process_texture_strcode(material["mdn_specGradientTexture"])
-    if "mdn_wrinkleTexture" in material:
-        mdn_material.wrinkleIndex = process_texture_strcode(material["mdn_wrinkleTexture"])
-    if "mdn_unknownTexture" in material:
-        mdn_material.unknownIndex = process_texture_strcode(material["mdn_unknownTexture"])
+        self.materials = []
+        self.textures = []
+        self.indices = {}
+        textures = {}
+        known = {}
+        for material in found:
+            mdn_material = create_material(material)
+            slots = get_material_textures(material)
+            key = (material.get("mdn_index"), repr(mdn_material), tuple(slots))
+            if key not in known:
+                known[key] = len(self.materials)
+                self.materials.append(mdn_material)
+                mdn_material.textureCount = max((i + 1 for i, strcode in enumerate(slots) if strcode is not None), default=0)
+                for (field, _), strcode in zip(TEXTURE_SLOTS, slots):
+                    if strcode is None:
+                        continue
+                    if strcode not in textures:
+                        textures[strcode] = len(self.textures)
+                        self.textures.append(MDN_Texture(strcode=strcode))
+                    setattr(mdn_material, field, textures[strcode])
+            self.indices[material.name] = known[key]
 
-    if "mdn_unknown_color1" in material:
-        mdn_material.unknown_color1 = tuple(material["mdn_unknown_color1"])
-    if "mdn_unknown_color2" in material:
-        mdn_material.unknown_color2 = tuple(material["mdn_unknown_color2"])
-    if "mdn_unknown_color3" in material:
-        mdn_material.unknown_color3 = tuple(material["mdn_unknown_color3"])
-    if "mdn_unknown_color4" in material:
-        mdn_material.unknown_color4 = tuple(material["mdn_unknown_color4"])
-    if "mdn_unknown_color5" in material:
-        mdn_material.unknown_color5 = tuple(material["mdn_unknown_color5"])
-    if "mdn_unknown_color6" in material:
-        mdn_material.unknown_color6 = tuple(material["mdn_unknown_color6"])
-    
-    mdn_material.textureCount = len(used_textures)
-    mdn_material.colorCount = 8
+    def index(self, material):
+        if material:
+            return self.indices[material.name]
+        if None not in self.indices:
+            self.indices[None] = len(self.materials)
+            self.materials.append(MDN_Material(flag=0x50, strcode=1, colorCount=8, diffuse_color=(1.0, 1.0, 1.0, 1.0)))
+        return self.indices[None]
 
 def create_default_material(material):
     mdn_material = MDN_Material()
@@ -741,6 +680,18 @@ def write_vertex_data(writer, mesh_obj, vertex_def, bone_name_to_idx):
     writer.seek(end_pos)
     writer.pad_to_alignment(16)
 
+def natural_order(obj):
+    """MDN_Mesh_2 before MDN_Mesh_10"""
+    return [int(part) if part.isdigit() else part for part in re.split(r'(\d+)', obj.name)]
+
+def default_mesh_flag(mesh_obj, face_types, has_bones):
+    flag = 0 if has_bones else MDN_MeshFlag.STAGE
+    if any(face_type & MDN_FaceType.DECAL for face_type in face_types):
+        flag |= MDN_MeshFlag.DECAL | MDN_MeshFlag.BLEND | 0x1000
+    elif any(face_type & MDN_FaceType.BLEND for face_type in face_types):
+        flag |= MDN_MeshFlag.BLEND | 0x1000
+    return flag
+
 class ExportMDN(Operator, ExportHelper):
     bl_idname = "export_mesh.mdn"
     bl_label = "Export MDN"
@@ -755,6 +706,7 @@ class ExportMDN(Operator, ExportHelper):
         writer = BinaryWriter(little_endian=False)
         
         meshes = [obj for obj in bpy.context.selected_objects if obj.type == 'MESH']
+        meshes.sort(key=natural_order)
         if not meshes:
             self.report({'ERROR'}, "No meshes selected")
             return {'CANCELLED'}
@@ -784,53 +736,29 @@ class ExportMDN(Operator, ExportHelper):
         if bones:
             skins = calculate_skin_indices(meshes, bone_name_to_idx)
 
-        materials = []
-        textures = []
-        material_lookup = {}
-        texture_lookup = {}
-
-        for mesh_obj in meshes:
-            for material_slot in mesh_obj.material_slots:
-                material = material_slot.material
-
-                if not material:
-                    continue
-
-                if  material.name not in material_lookup:
-                    if "mdn_flag" in material:
-                        mdn_material = MDN_Material()
-                        mdn_material.flag = material["mdn_flag"]
-                        mdn_material.strcode = strcode_from_name(material.name)
-                        mdn_material.textureCount = material["mdn_textureCount"]
-                        mdn_material.colorCount = material["mdn_colorCount"]
-                    
-                    else:
-                        mdn_material = create_default_material(material)
-                    
-                    process_material_nodes(material, mdn_material, textures, texture_lookup)
-                    
-                    materials.append(mdn_material)
-                    material_lookup[material.name] = len(materials) - 1
-                    
-        # Update face material indices
+        material_table = MaterialTable(meshes)
         faces = []
+        first_faces = []
+        mesh_flags = []
         current_face_offset = 0
         for mesh_obj in meshes:
-            material_face_counts = calculate_face_counts(mesh_obj)
-            material_indices = get_face_material_indices(mesh_obj, material_lookup)
-            
-            for mat_idx, face_count in material_face_counts:
-                material_group = material_indices[mat_idx] if mat_idx < len(material_indices) else 0
-                face = MDN_Face(
-                    type=0x8000,
+            first_faces.append(len(faces))
+            for slot, face_count in calculate_face_counts(mesh_obj):
+                material = mesh_obj.material_slots[slot].material if slot < len(mesh_obj.material_slots) else None
+                face_type = flag_from_property(material, "mdn_faceType", MDN_FaceType.TRIANGLES) if material else 0
+                faces.append(MDN_Face(
+                    type=face_type | MDN_FaceType.TRIANGLES,
                     count=face_count,
                     offset=current_face_offset,
-                    matGroup=material_group,
+                    matGroup=material_table.index(material),
                     start=0,
                     size=len(mesh_obj.data.vertices)
-                )
-                faces.append(face)
+                ))
                 current_face_offset += face_count * 2
+            default = default_mesh_flag(mesh_obj, [face.type for face in faces[first_faces[-1]:]], bool(bones))
+            mesh_flags.append(flag_from_property(mesh_obj, "mdn_meshFlag", default))
+        materials = material_table.materials
+        textures = material_table.textures
 
         basename = os.path.splitext(os.path.basename(filepath))[0]
 
@@ -873,9 +801,9 @@ class ExportMDN(Operator, ExportHelper):
 
             mdn_mesh = MDN_Mesh(
                 groupIdx=mesh_to_group.get(mesh_obj, 0),
-                flag=0,
+                flag=mesh_flags[mesh_idx],
                 numFaceIdx=len(material_face_counts),
-                faceIdx=sum(len(calculate_face_counts(m)) for m in meshes[:mesh_idx]),
+                faceIdx=first_faces[mesh_idx],
                 vertexDefIdx=meshes.index(mesh_obj),
                 skinIdx=mesh_obj.get("mdn_skin_index", 0),
                 numVertex=len(mesh.vertices),

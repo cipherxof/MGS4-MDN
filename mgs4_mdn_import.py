@@ -141,7 +141,7 @@ def setup_bone_weights(mesh_obj, bone_weights, bone_indices, bones, skin_data=No
     
     return vertex_groups
 
-def create_material(material, textures, base_path):
+def create_material(material, textures, base_path, index, face_type):
     mat_name = f"{material.strcode:08X}"
     b_material = bpy.data.materials.new(name=mat_name)
     b_material.use_nodes = True
@@ -154,25 +154,14 @@ def create_material(material, textures, base_path):
     
     b_material["mdn_flag"] = material.flag
     b_material["mdn_strcode"] = material.strcode
-    b_material["mdn_textureCount"] = material.textureCount
     b_material["mdn_colorCount"] = material.colorCount
+    b_material["mdn_index"] = index
+    b_material["mdn_faceType"] = f"{face_type:04X}"
     
-    if material.diffuseIndex >= 0 and material.diffuseIndex < len(textures):
-        b_material["mdn_diffuseTexture"] = textures[material.diffuseIndex].strcode
-    if material.normalIndex >= 0 and material.normalIndex < len(textures):
-        b_material["mdn_normalTexture"] = textures[material.normalIndex].strcode
-    if material.specularIndex >= 0 and material.specularIndex < len(textures):
-        b_material["mdn_specularTexture"] = textures[material.specularIndex].strcode
-    if material.filterIndex >= 0 and material.filterIndex < len(textures):
-        b_material["mdn_filterTexture"] = textures[material.filterIndex].strcode
-    if material.ambientIndex >= 0 and material.ambientIndex < len(textures):
-        b_material["mdn_ambientTexture"] = textures[material.ambientIndex].strcode
-    if material.specGradientIndex >= 0 and material.specGradientIndex < len(textures):
-        b_material["mdn_specGradientTexture"] = textures[material.specGradientIndex].strcode
-    if material.wrinkleIndex >= 0 and material.wrinkleIndex < len(textures):
-        b_material["mdn_wrinkleTexture"] = textures[material.wrinkleIndex].strcode
-    if material.unknownIndex >= 0 and material.unknownIndex < len(textures):
-        b_material["mdn_unknownTexture"] = textures[material.unknownIndex].strcode
+    for field, prop in TEXTURE_SLOTS[:material.textureCount]:
+        texture_index = getattr(material, field)
+        if texture_index < len(textures):
+            b_material[prop] = textures[texture_index].strcode
     
     b_material["mdn_diffuse_color"] = material.diffuse_color
     b_material["mdn_specular_color"] = material.specular_color
@@ -211,7 +200,7 @@ def create_material(material, textures, base_path):
         (material.diffuseIndex, "Diffuse", 0, "Base Color"),
         (material.normalIndex, "Normal", 1, "Normal"),
         (material.specularIndex, "Specular", 2, "Specular IOR Level")
-    ]
+    ][:material.textureCount]
     
     for tex_idx, tex_type, y_offset, input_name in texture_slots:
         if tex_idx >= 0 and tex_idx < len(textures):
@@ -483,10 +472,13 @@ class ImportMDN(Operator, ImportHelper):
         if bones:
             armature_obj, bone_data = create_armature(bones)
             
-        # Create materials
+        # A material that the file draws in several ways becomes one Blender material for each way
         b_materials = {}
-        for material in materials:
-            b_materials[material.strcode] = create_material(material, textures, base_path + "/textures")
+        def get_material(face):
+            key = (face.matGroup, face.type)
+            if key not in b_materials:
+                b_materials[key] = create_material(materials[face.matGroup], textures, base_path + "/textures", *key)
+            return b_materials[key]
         
         # Create parent groups first
         group_objects = {}
@@ -494,6 +486,8 @@ class ImportMDN(Operator, ImportHelper):
             group_name = f"MeshGroup_{group.strcode:08X}"
             empty_obj = bpy.data.objects.new(group_name, None)
             empty_obj.empty_display_type = 'CUBE'
+            empty_obj["mdn_index"] = idx
+            empty_obj["mdn_groupFlag"] = f"{group.flag:X}"
             bpy.context.collection.objects.link(empty_obj)
             group_objects[idx] = empty_obj
         
@@ -513,6 +507,7 @@ class ImportMDN(Operator, ImportHelper):
             mesh_name = f"MDN_Mesh_{mesh_idx}"
             mesh_data = bpy.data.meshes.new(name=mesh_name)
             mesh_obj = bpy.data.objects.new(mesh_name, mesh_data)
+            mesh_obj["mdn_meshFlag"] = f"{mdn_mesh.flag:08X}"
             bpy.context.collection.objects.link(mesh_obj)
             
             # Read vertex data
@@ -521,28 +516,19 @@ class ImportMDN(Operator, ImportHelper):
             vertices, normals, tangents, uvs, bone_weights, bone_indices, vertex_colors = read_vertex_buffer(
                 reader, vertex_def, mdn_mesh.numVertex)
             
-            # Read faces and assign materials
+            # Faces of the same material share a slot
             face_indices = []
             face_materials = []
-            material_indices = {}
-            if mdn_mesh.numFaceIdx > 0:
-                face_start_idx = 0
-                for face_idx in range(mdn_mesh.faceIdx, mdn_mesh.faceIdx + mdn_mesh.numFaceIdx):
-                    face = faces[face_idx]
-                    reader.seek(header.faceBufferOffset + face.offset)
-                    section_indices = read_face_buffer(reader, face)
-                    face_indices.extend(section_indices)
-                
-                    if face.matGroup < len(materials):
-                        material = materials[face.matGroup]
-                        if material.strcode in b_materials:
-                            if material.strcode not in material_indices:
-                                mesh_data.materials.append(b_materials[material.strcode])
-                                material_indices[material.strcode] = len(mesh_data.materials) - 1
-                        
-                            mat_idx = material_indices[material.strcode]
-                            face_materials.extend([mat_idx] * len(section_indices))
-                    face_start_idx += len(section_indices)
+            material_slots = {}
+            for face in faces[mdn_mesh.faceIdx:mdn_mesh.faceIdx + mdn_mesh.numFaceIdx]:
+                key = (face.matGroup, face.type)
+                if key not in material_slots:
+                    material_slots[key] = len(mesh_data.materials)
+                    mesh_data.materials.append(get_material(face) if face.matGroup < len(materials) else None)
+                reader.seek(header.faceBufferOffset + face.offset)
+                section_indices = read_face_buffer(reader, face)
+                face_indices.extend(section_indices)
+                face_materials.extend([material_slots[key]] * len(section_indices))
 
             # Create mesh geometry
             if vertices and face_indices:

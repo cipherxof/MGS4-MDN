@@ -719,3 +719,39 @@ class MDN_DataType:
     BYTE = 0x09
     FLOAT_COMPRESSED = 0x0A
     BYTE_COMPRESSED = 0x0B
+
+class MDN_FaceType:
+    """How the game draws a group of faces (MDN_Face.type)."""
+    DECAL = 0x0010          # wins against the surface it lies on
+    TWO_SIDED = 0x0020
+    BLEND = 0x0200          # partly see-through
+    CUTOUT = 0x0400         # holes from the texture's alpha
+    TRIANGLES = 0x8000
+
+class MDN_MeshFlag:
+    DECAL = 0x01000010
+    BLEND = 0x04000000
+    STAGE = 0x10000000
+    LAYER_SHIFT = 16        # decals: higher layers lie on lower ones
+    LAYER_MASK = 0xFF << 16
+
+# Texture slots of a material in file order: field of MDN_Material, custom property in Blender
+TEXTURE_SLOTS = [
+    ("diffuseIndex", "mdn_diffuseTexture"),
+    ("normalIndex", "mdn_normalTexture"),
+    ("specularIndex", "mdn_specularTexture"),
+    ("filterIndex", "mdn_filterTexture"),
+    ("ambientIndex", "mdn_ambientTexture"),
+    ("specGradientIndex", "mdn_specGradientTexture"),
+    ("wrinkleIndex", "mdn_wrinkleTexture"),
+    ("unknownIndex", "mdn_unknownTexture"),
+]
+
+COLOR_FIELDS = ["diffuse_color", "specular_color"] + [f"unknown_color{i}" for i in range(1, 7)]
+
+def flag_from_property(owner, name, default):
+    """Flags are kept as hex text, because Blender shows and stores whole numbers as signed decimals."""
+    value = owner.get(name)
+    if value is None:
+        return default
+    return int(value, 16) if isinstance(value, str) else int(value) & 0xFFFFFFFF
