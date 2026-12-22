@@ -10,7 +10,7 @@ import os
 bl_info = {
     "name": "Metal Gear Solid 4 MDN Import",
     "author": "cipherxof",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 3, 2),
     "location": "File > Import > MGS4 MDN (.mdn)",
     "description": "Import MGS4 MDN format",
