@@ -5,7 +5,7 @@ import bpy
 import mathutils
 import numpy as np
 from bpy_extras.io_utils import ExportHelper
-from bpy.props import StringProperty, BoolProperty
+from bpy.props import StringProperty, EnumProperty, BoolProperty
 from bpy.types import Operator
 from mgs4_mdn_shared import *
 
@@ -478,11 +478,14 @@ class MeshData:
             group = triangles[slots == slot]
             self.faces += [(slot, group[i:i + limit]) for i in range(0, len(group), limit)]
 
-    def vertex_definition(self, offset):
+    def vertex_definition(self, native, offset):
+        """The native game has no packed vectors and keeps normals and tangents as floats."""
+        vector = MDN_DataType.FLOAT if native else MDN_DataType.FLOAT_COMPRESSED
+        pack = unit_normals if native else pack_normals
         elements = [(MDN_Definition.POSITION, MDN_DataType.FLOAT, self.positions)]
         if self.weights is not None:
             elements.append((MDN_Definition.WEIGHT, MDN_DataType.UBYTE, self.weights))
-        elements.append((MDN_Definition.NORMAL, MDN_DataType.FLOAT_COMPRESSED, pack_normals(self.normals)))
+        elements.append((MDN_Definition.NORMAL, vector, pack(self.normals)))
         if self.colors is not None:
             elements.append((MDN_Definition.COLOR, MDN_DataType.UBYTE, self.colors))
         if self.bones is not None:
@@ -490,7 +493,7 @@ class MeshData:
         for i, uv in enumerate(self.uvs):
             elements.append((MDN_Definition.TEXTURE00 + i, MDN_DataType.HALFFLOAT, uv))
         if self.tangents is not None:
-            elements.append((MDN_Definition.TANGENT, MDN_DataType.FLOAT_COMPRESSED, pack_normals(self.tangents)))
+            elements.append((MDN_Definition.TANGENT, vector, pack(self.tangents)))
 
         vertex_def = MDN_VertexDefinition(defintionCount=len(elements), stride=12, offset=offset,
                                           definition=[], position=[])
@@ -512,12 +515,12 @@ class MeshData:
         vertex_def.stride = position
         return vertex_def
 
-    def vertex_bytes(self, vertex_def):
+    def vertex_bytes(self, vertex_def, native):
         if not self.count:
             return b""
         rows = np.zeros((self.count, vertex_def.stride), dtype=np.uint8)
         for position, values in self.elements:
-            stored = values.astype(values.dtype.newbyteorder('>'))
+            stored = values.astype(values.dtype.newbyteorder('<' if native else '>'))
             stored = np.frombuffer(stored.tobytes(), np.uint8).reshape(self.count, -1)
             rows[:, position:position + stored.shape[1]] = stored
         return rows.tobytes()
@@ -550,6 +553,11 @@ def set_bone_bounds(bones, mesh_data):
         bones[bone].max = positions.max(0).tolist() + [1.0]
         bones[bone].min = positions.min(0).tolist() + [1.0]
 
+def unit_normals(vectors):
+    """Vectors from a PS3 model are only about 1 long. The others stay exactly as they are."""
+    far = np.abs(np.linalg.norm(vectors, axis=1) - 1) > 1e-5
+    return np.where(far[:, None], normalize_rows(vectors), vectors).astype(np.float32)
+
 def natural_order(obj):
     """MDN_Mesh_2 before MDN_Mesh_10"""
     return [int(part) if part.isdigit() else part for part in re.split(r'(\d+)', obj.name)]
@@ -572,6 +580,15 @@ class ExportMDN(Operator, ExportHelper):
         options={'HIDDEN'},
     )
 
+    platform: EnumProperty(
+        name="Game",
+        items=[
+            ('PS3', "PS3", "Big-endian, packed normals"),
+            ('NATIVE', "Native (PC)", "Little-endian, normals as floats"),
+        ],
+        default='PS3',
+    )
+
     recalculate_tangents: BoolProperty(
         name="Recalculate Tangents",
         description="Calculate the tangents from the UVs. "
@@ -580,7 +597,8 @@ class ExportMDN(Operator, ExportHelper):
     )
 
     def write_mdn(self, context, filepath):
-        writer = BinaryWriter(little_endian=False)
+        native = self.platform == 'NATIVE'
+        writer = BinaryWriter(little_endian=native)
         
         meshes = [obj for obj in bpy.context.selected_objects if obj.type == 'MESH']
         meshes.sort(key=natural_order)
@@ -701,7 +719,7 @@ class ExportMDN(Operator, ExportHelper):
         vertex_defs = []
         vertex_offset = 0
         for data in mesh_data:
-            vertex_def = data.vertex_definition(vertex_offset)
+            vertex_def = data.vertex_definition(native, vertex_offset)
             vertex_def.write(writer)
             vertex_defs.append(vertex_def)
             vertex_offset = (vertex_offset + data.count * vertex_def.stride + 15) & ~15
@@ -729,7 +747,7 @@ class ExportMDN(Operator, ExportHelper):
         writer.pad_to_alignment(16)
         header.vertexBufferOffset = writer.get_offset()
         for data, vertex_def in zip(mesh_data, vertex_defs):
-            writer.write_bytes(data.vertex_bytes(vertex_def))
+            writer.write_bytes(data.vertex_bytes(vertex_def, native))
             writer.pad_to_alignment(16)
         header.vertexBufferSize = writer.get_offset() - header.vertexBufferOffset
         
@@ -739,7 +757,7 @@ class ExportMDN(Operator, ExportHelper):
 
         for data in mesh_data:
             for _, triangles in data.faces:
-                writer.write_bytes(triangles.astype('>u2').tobytes())
+                writer.write_bytes(triangles.astype('<u2' if native else '>u2').tobytes())
 
         writer.pad_to_alignment(16)
         header.faceBufferSize = writer.get_offset() - header.faceBufferOffset
@@ -749,6 +767,8 @@ class ExportMDN(Operator, ExportHelper):
         writer.seek(header_start)
         header.write(writer)
         writer.seek(header.fileSize)
+        writer.data[4:8] = header.filename.to_bytes(4, 'big')      # big-endian in both games, like the magic number
+        writer.data[0:4] = header.magic.to_bytes(4, 'big')
         
         # Write the file
         with open(filepath, 'wb') as f:

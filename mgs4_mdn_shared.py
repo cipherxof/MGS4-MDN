@@ -28,6 +28,10 @@ def strcode_from_name(name):
     except ValueError:
         return 0xDEADBEEF
         
+def is_little_endian(data):
+    """The native (PC) game stores models in little-endian, the PS3 in big-endian. The header holds the file size."""
+    return len(data) >= 0x60 and struct.unpack_from('<I', data, 0x5C)[0] == len(data)
+
 def float_to_half(value):
     return struct.unpack('H', struct.pack('e', max(-65504.0, min(65504.0, value))))[0]
 
@@ -748,15 +752,16 @@ def pack_normals(vectors):
     packed = ((parts[:, 2] & 0x3FF) << 22) | ((parts[:, 1] & 0x7FF) << 11) | (parts[:, 0] & 0x7FF)
     return packed.astype(np.uint32)
 
-def read_vertex_elements(data, start, vertex_def, count):
+def read_vertex_elements(data, little_endian, start, vertex_def, count):
     """{component: rows of numbers} of a mesh. Colors, weights and bone numbers stay bytes."""
+    endian = '<' if little_endian else '>'
     formats = {
-        MDN_DataType.FLOAT: ('>f4', 3),
-        MDN_DataType.SHORT: ('>u2', 2),
-        MDN_DataType.HALFFLOAT: ('>f2', 2),
+        MDN_DataType.FLOAT: (endian + 'f4', 3),
+        MDN_DataType.SHORT: (endian + 'u2', 2),
+        MDN_DataType.HALFFLOAT: (endian + 'f2', 2),
         MDN_DataType.UBYTE: ('u1', 4),
         MDN_DataType.BYTE: ('u1', 4),
-        MDN_DataType.FLOAT_COMPRESSED: ('>u4', 1),
+        MDN_DataType.FLOAT_COMPRESSED: (endian + 'u4', 1),
     }
     elements = {}
     for i in range(vertex_def.defintionCount):

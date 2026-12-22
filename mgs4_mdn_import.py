@@ -211,9 +211,9 @@ def create_material(material, textures, base_path, index, face_type):
     
     return b_material
 
-def read_triangles(data, start, face, num_vertices):
+def read_triangles(data, little_endian, start, face, num_vertices):
     """Rows of three vertex numbers, turned so that the front is where Blender expects it."""
-    indices = np.frombuffer(data, '>u2', face.count, start).astype(np.int32)
+    indices = np.frombuffer(data, '<u2' if little_endian else '>u2', face.count, start).astype(np.int32)
 
     if face.type & MDN_FaceType.TRIANGLES:
         triangles = indices[:len(indices) // 3 * 3].reshape(-1, 3)
@@ -285,7 +285,8 @@ class ImportMDN(Operator, ImportHelper):
         with open(filepath, 'rb') as file:
             data = file.read()
         
-        reader = BinaryReader(data, little_endian=False)
+        little_endian = is_little_endian(data)
+        reader = BinaryReader(data, little_endian)
         header = MDN_Header.read(reader)
         
         # Read all data structures first
@@ -358,7 +359,7 @@ class ImportMDN(Operator, ImportHelper):
             
             vertex_def = vertex_defs[mdn_mesh.vertexDefIdx]
             elements = read_vertex_elements(
-                data, header.vertexBufferOffset + vertex_def.offset, vertex_def, mdn_mesh.numVertex)
+                data, little_endian, header.vertexBufferOffset + vertex_def.offset, vertex_def, mdn_mesh.numVertex)
             mesh_obj["mdn_tangents"] = MDN_Definition.TANGENT in elements
             
             # Each group of faces gets a material slot. Large groups are split in the file, they continue in the next one.
@@ -370,7 +371,7 @@ class ImportMDN(Operator, ImportHelper):
                     mesh_data.materials.append(get_material(face) if face.matGroup < len(materials) else None)
                     previous = (face.matGroup, face.type)
                 triangles.append(read_triangles(
-                    data, header.faceBufferOffset + face.offset, face, mdn_mesh.numVertex))
+                    data, little_endian, header.faceBufferOffset + face.offset, face, mdn_mesh.numVertex))
                 slots += [len(mesh_data.materials) - 1] * len(triangles[-1])
             
             if triangles and MDN_Definition.POSITION in elements:
