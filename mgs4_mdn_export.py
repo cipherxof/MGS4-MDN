@@ -5,8 +5,8 @@ import bpy
 import mathutils
 import numpy as np
 from bpy_extras.io_utils import ExportHelper
-from bpy.props import StringProperty, EnumProperty, BoolProperty
-from bpy.types import Operator
+from bpy.props import StringProperty, EnumProperty, BoolProperty, IntProperty
+from bpy.types import Operator, Panel
 from mgs4_mdn_shared import *
 
 bl_info = {
@@ -807,16 +807,97 @@ class ExportMDN(Operator, ExportHelper):
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
 
+# How the faces of a material are drawn. The panel changes the numbers that the file has for it.
+
+def objects_with(material):
+    return [obj for obj in bpy.data.objects if obj.type == 'MESH' and material.name in obj.data.materials]
+
+def set_face_type(material, face_type):
+    material["mdn_faceType"] = f"{face_type | MDN_FaceType.TRIANGLES:04X}"
+    material.use_backface_culling = not face_type & MDN_FaceType.TWO_SIDED
+
+DRAW_MODES = [
+    ('SOLID', "Solid", "", 0),
+    ('BLEND', "See-through", "Glass and the like", MDN_FaceType.BLEND),
+    ('DECAL', "Decal", "Lies on another surface, without flicker", MDN_FaceType.BLEND | MDN_FaceType.DECAL),
+]
+
+def get_draw_mode(material):
+    face_type = flag_from_property(material, "mdn_faceType", 0)
+    return 2 if face_type & MDN_FaceType.DECAL else 1 if face_type & MDN_FaceType.BLEND else 0
+
+def set_draw_mode(material, mode):
+    keep = flag_from_property(material, "mdn_faceType", 0) & ~(MDN_FaceType.BLEND | MDN_FaceType.DECAL)
+    set_face_type(material, keep | DRAW_MODES[mode][3])
+    for obj in objects_with(material):      # the mesh has to agree with it
+        if "mdn_meshFlag" in obj:
+            keep = flag_from_property(obj, "mdn_meshFlag", 0) & ~(MDN_MeshFlag.BLEND | MDN_MeshFlag.DECAL | 0x1000)
+            face_types = [flag_from_property(m, "mdn_faceType", 0) for m in obj.data.materials if m]
+            obj["mdn_meshFlag"] = f"{keep | default_mesh_flag(obj, face_types, True):08X}"
+
+def face_type_switch(bit):
+    def get(material):
+        return bool(flag_from_property(material, "mdn_faceType", 0) & bit)
+
+    def set(material, value):
+        face_type = flag_from_property(material, "mdn_faceType", 0)
+        set_face_type(material, face_type | bit if value else face_type & ~bit)
+
+    return dict(get=get, set=set)
+
+def get_decal_layer(obj):
+    return (flag_from_property(obj, "mdn_meshFlag", 0) & MDN_MeshFlag.LAYER_MASK) >> MDN_MeshFlag.LAYER_SHIFT
+
+def set_decal_layer(obj, layer):
+    face_types = [flag_from_property(m, "mdn_faceType", 0) for m in obj.data.materials if m]
+    has_bones = any(modifier.type == 'ARMATURE' for modifier in obj.modifiers)
+    flag = flag_from_property(obj, "mdn_meshFlag", default_mesh_flag(obj, face_types, has_bones))
+    obj["mdn_meshFlag"] = f"{flag & ~MDN_MeshFlag.LAYER_MASK | layer << MDN_MeshFlag.LAYER_SHIFT:08X}"
+
+class MATERIAL_PT_mdn(Panel):
+    bl_label = "MGS4 MDN"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "material"
+
+    @classmethod
+    def poll(cls, context):
+        return context.material is not None
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        material = context.material
+        layout.prop(material, "mdn_draw_mode")
+        layout.prop(material, "mdn_two_sided")
+        layout.prop(material, "mdn_cutout")
+        if context.object and context.object.type == 'MESH' and get_draw_mode(material) == 2:
+            layout.prop(context.object, "mdn_decal_layer")
+
 def menu_func_export(self, context):
     self.layout.operator(ExportMDN.bl_idname, text="MGS4 Model (.mdn)")
 
 def register():
+    bpy.types.Material.mdn_draw_mode = EnumProperty(
+        name="Draw As", items=[(key, name, text, i) for i, (key, name, text, _) in enumerate(DRAW_MODES)],
+        get=get_draw_mode, set=set_draw_mode)
+    bpy.types.Material.mdn_two_sided = BoolProperty(name="Both Sides", **face_type_switch(MDN_FaceType.TWO_SIDED))
+    bpy.types.Material.mdn_cutout = BoolProperty(name="Cut Out by Alpha", **face_type_switch(MDN_FaceType.CUTOUT))
+    bpy.types.Object.mdn_decal_layer = IntProperty(
+        name="Decal Layer", description="Higher layers lie on lower ones", min=0, max=255,
+        get=get_decal_layer, set=set_decal_layer)
+    bpy.utils.register_class(MATERIAL_PT_mdn)
     bpy.utils.register_class(ExportMDN)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     bpy.utils.unregister_class(ExportMDN)
+    bpy.utils.unregister_class(MATERIAL_PT_mdn)
+    del bpy.types.Object.mdn_decal_layer
+    del bpy.types.Material.mdn_cutout
+    del bpy.types.Material.mdn_two_sided
+    del bpy.types.Material.mdn_draw_mode
 
 if __name__ == "__main__":
     register()
