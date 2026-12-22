@@ -20,6 +20,7 @@ bl_info = {
 }
 
 MODEL_EXPORT_SCALE = 1.0
+MAX_FACE_INDICES = 2049     # of one MDN_Face, larger groups of faces are split
 
 def blender_to_game(vector):
     return mathutils.Vector((vector.x, vector.z, 0.0 - vector.y))       # never -0.0
@@ -471,7 +472,11 @@ class MeshData:
         # The front of a face is the other way round in the game
         if mirrored == faces_against_normals(mesh_obj):
             triangles = triangles[:, [0, 2, 1]]
-        self.faces = [(slot, triangles[slots == slot]) for slot in np.unique(slots).tolist()]
+        limit = MAX_FACE_INDICES // 3
+        self.faces = []
+        for slot in np.unique(slots).tolist():
+            group = triangles[slots == slot]
+            self.faces += [(slot, group[i:i + limit]) for i in range(0, len(group), limit)]
 
     def vertex_definition(self, offset):
         elements = [(MDN_Definition.POSITION, MDN_DataType.FLOAT, self.positions)]
@@ -625,13 +630,14 @@ class ExportMDN(Operator, ExportHelper):
             for slot, triangles in data.faces:
                 material = mesh_obj.material_slots[slot].material if slot < len(mesh_obj.material_slots) else None
                 face_type = flag_from_property(material, "mdn_faceType", MDN_FaceType.TRIANGLES) if material else 0
+                first, last = int(triangles.min()), int(triangles.max())
                 faces.append(MDN_Face(
                     type=face_type | MDN_FaceType.TRIANGLES,
                     count=triangles.size,
                     offset=current_face_offset,
                     matGroup=material_table.index(material),
-                    start=0,
-                    size=data.count
+                    start=first,
+                    size=min(last - first + 1, 0xFFFF)
                 ))
                 current_face_offset += triangles.size * 2
             default = default_mesh_flag(mesh_obj, [face.type for face in faces[first_faces[-1]:]], bool(bones))

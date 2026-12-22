@@ -215,7 +215,16 @@ def read_triangles(data, start, face, num_vertices):
     """Rows of three vertex numbers, turned so that the front is where Blender expects it."""
     indices = np.frombuffer(data, '>u2', face.count, start).astype(np.int32)
 
-    triangles = indices[:len(indices) // 3 * 3].reshape(-1, 3)
+    if face.type & MDN_FaceType.TRIANGLES:
+        triangles = indices[:len(indices) // 3 * 3].reshape(-1, 3)
+    else:
+        strips = []
+        for strip in np.split(indices, np.flatnonzero(indices == 0xFFFF)):
+            strip = strip[strip != 0xFFFF]
+            for i in range(len(strip) - 2):
+                strips.append(strip[[i, i + 1, i + 2]] if i % 2 == 0 else strip[[i + 1, i, i + 2]])
+        triangles = np.array(strips, dtype=np.int32).reshape(-1, 3)
+
     a, b, c = triangles.T
     usable = (a != b) & (b != c) & (a != c) & (triangles.max(axis=1, initial=0) < num_vertices)
     if not usable.all():
@@ -352,18 +361,17 @@ class ImportMDN(Operator, ImportHelper):
                 data, header.vertexBufferOffset + vertex_def.offset, vertex_def, mdn_mesh.numVertex)
             mesh_obj["mdn_tangents"] = MDN_Definition.TANGENT in elements
             
-            # Faces of the same material share a slot
+            # Each group of faces gets a material slot. Large groups are split in the file, they continue in the next one.
             triangles = []
             slots = []
-            material_slots = {}
+            previous = None
             for face in faces[mdn_mesh.faceIdx:mdn_mesh.faceIdx + mdn_mesh.numFaceIdx]:
-                key = (face.matGroup, face.type)
-                if key not in material_slots:
-                    material_slots[key] = len(mesh_data.materials)
+                if previous != (face.matGroup, face.type):
                     mesh_data.materials.append(get_material(face) if face.matGroup < len(materials) else None)
+                    previous = (face.matGroup, face.type)
                 triangles.append(read_triangles(
                     data, header.faceBufferOffset + face.offset, face, mdn_mesh.numVertex))
-                slots += [material_slots[key]] * len(triangles[-1])
+                slots += [len(mesh_data.materials) - 1] * len(triangles[-1])
             
             if triangles and MDN_Definition.POSITION in elements:
                 fill_mesh(mesh_data, elements, np.concatenate(triangles), slots)

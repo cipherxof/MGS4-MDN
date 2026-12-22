@@ -689,7 +689,7 @@ class MDN_FaceType:
     TWO_SIDED = 0x0020
     BLEND = 0x0200          # partly see-through
     CUTOUT = 0x0400         # holes from the texture's alpha
-    TRIANGLES = 0x8000
+    TRIANGLES = 0x8000      # without it the indices are triangle strips
 
 class MDN_MeshFlag:
     DECAL = 0x01000010
