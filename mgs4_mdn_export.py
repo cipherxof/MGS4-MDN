@@ -312,25 +312,37 @@ def get_corner_normals(mesh):
     mesh.corner_normals.foreach_get('vector', normals)
     return normals.reshape(-1, 3)
 
-def get_corner_tangents(mesh):
-    """(tangent of each corner, side of its mirrored texture)"""
-    count = len(mesh.loops)
+def get_corner_tangents(mesh, corner_vertices, recalculate):
+    """(tangent of each corner, side of its mirrored texture). Uses the tangents of the imported file,
+    and calculates the ones that are missing."""
+    count = len(corner_vertices)
     side = np.zeros(count, dtype=np.float32)
+    imported = mesh.attributes.get("mdn_tangent")
     tangents = np.zeros((count, 3), dtype=np.float32)
-    try:
-        mesh.calc_tangents()
-    except RuntimeError as error:       # faces with more than four corners
-        print(f"Warning: no tangents for {mesh.name}: {error}")
-        return tangents, side
-    mesh.loops.foreach_get('tangent', tangents.ravel())
-    mesh.loops.foreach_get('bitangent_sign', side)
-    mesh.free_tangents()
+    if imported and imported.data_type == 'FLOAT_VECTOR' and imported.domain == 'POINT' and not (recalculate and mesh.uv_layers):
+        values = np.empty(len(imported.data) * 3, dtype=np.float32)
+        imported.data.foreach_get('vector', values)
+        tangents = values.reshape(-1, 3)[corner_vertices]
+
+    missing = ~tangents.any(axis=1)
+    if missing.any() and mesh.uv_layers:
+        try:
+            mesh.calc_tangents()
+        except RuntimeError as error:       # faces with more than four corners
+            print(f"Warning: no tangents for {mesh.name}: {error}")
+            return tangents, side
+        values = np.empty(count * 3, dtype=np.float32)
+        mesh.loops.foreach_get('tangent', values)
+        tangents = np.where(missing[:, None], values.reshape(-1, 3), tangents)
+        mesh.loops.foreach_get('bitangent_sign', side)
+        side[~missing] = 0
+        mesh.free_tangents()
     return tangents, side
 
 class MeshData:
     """A Blender mesh the way the game stores it: one position, normal, color and set of UVs for each vertex."""
 
-    def __init__(self, mesh_obj, bone_name_to_idx, skin_table):
+    def __init__(self, mesh_obj, bone_name_to_idx, skin_table, recalculate_tangents=False):
         mesh = mesh_obj.data
         mesh.calc_loop_triangles()
         corner_count = len(mesh.loops)
@@ -342,8 +354,8 @@ class MeshData:
         positions = positions.reshape(-1, 3)
         normals = get_corner_normals(mesh)
         tangents, side = None, None
-        if mesh.uv_layers:
-            tangents, side = get_corner_tangents(mesh)
+        if mesh_obj.get("mdn_tangents", True) and (mesh.uv_layers or "mdn_tangent" in mesh.attributes):
+            tangents, side = get_corner_tangents(mesh, corner_vertices, recalculate_tangents)
 
         # Untouched numbers stay exactly as they are
         matrix = np.array(mesh_obj.matrix_world, dtype=np.float64)
@@ -401,7 +413,11 @@ class MeshData:
         if tangents is not None:
             total = np.zeros((self.count, 3))
             np.add.at(total, corner_to_vertex, tangents.astype(np.float64))
-            self.tangents = blender_to_game_array(normalize_rows(total).astype(np.float32))
+            single = np.bincount(corner_to_vertex, minlength=self.count) == 1
+            same = np.ones(self.count, dtype=bool)
+            np.logical_and.at(same, corner_to_vertex, (tangents == tangents[first][corner_to_vertex]).all(1))
+            average = np.where((single | same)[:, None], tangents[first], normalize_rows(total))
+            self.tangents = blender_to_game_array(average.astype(np.float32))
 
         self.set_weights(mesh_obj, bone_name_to_idx, skin_table)
         self.set_faces(mesh_obj, corner_to_vertex, np.linalg.det(matrix[:3, :3]) < 0)
@@ -551,6 +567,13 @@ class ExportMDN(Operator, ExportHelper):
         options={'HIDDEN'},
     )
 
+    recalculate_tangents: BoolProperty(
+        name="Recalculate Tangents",
+        description="Calculate the tangents from the UVs. "
+                    "Off: only where the imported model has none. Turn it on after you have changed UVs",
+        default=False,
+    )
+
     def write_mdn(self, context, filepath):
         writer = BinaryWriter(little_endian=False)
         
@@ -580,7 +603,8 @@ class ExportMDN(Operator, ExportHelper):
         bones, bone_name_to_idx = collect_bones(armature_obj) if armature_obj else ([], {})
         groups, mesh_to_group = collect_groups(meshes, armature_obj)
         skin_table = SkinTable()
-        mesh_data = [MeshData(mesh_obj, bone_name_to_idx, skin_table) for mesh_obj in meshes]
+        mesh_data = [MeshData(mesh_obj, bone_name_to_idx, skin_table, self.recalculate_tangents)
+                     for mesh_obj in meshes]
         skins = skin_table.skins
         set_bone_bounds(bones, mesh_data)
 

@@ -240,6 +240,10 @@ def fill_mesh(mesh, elements, triangles, slots):
         else:
             mesh.normals_split_custom_set_from_vertices(game_to_blender_array(normals).tolist())
 
+    tangents = elements.get(MDN_Definition.TANGENT)
+    if tangents is not None:
+        set_vertex_vectors(mesh, "mdn_tangent", tangents)
+
     for i in range(6):
         uvs = elements.get(MDN_Definition.TEXTURE00 + i)
         if uvs is None and i == 0:
@@ -346,6 +350,7 @@ class ImportMDN(Operator, ImportHelper):
             vertex_def = vertex_defs[mdn_mesh.vertexDefIdx]
             elements = read_vertex_elements(
                 data, header.vertexBufferOffset + vertex_def.offset, vertex_def, mdn_mesh.numVertex)
+            mesh_obj["mdn_tangents"] = MDN_Definition.TANGENT in elements
             
             # Faces of the same material share a slot
             triangles = []
