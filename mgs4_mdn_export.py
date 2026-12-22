@@ -1,5 +1,6 @@
 import os
 import re
+import math
 import bpy
 import mathutils
 import numpy as np
@@ -23,6 +24,11 @@ MODEL_EXPORT_SCALE = 1.0
 def blender_to_game(vector):
     return mathutils.Vector((vector.x, vector.z, 0.0 - vector.y))       # never -0.0
 
+def is_old_import(mesh_obj):
+    """Imported by version 1.0: the vertex groups are named after the wrong bones, in the way that the old
+    export expected. They still have to come out right."""
+    return "skinned_bones" in mesh_obj and "mdn_meshFlag" not in mesh_obj
+
 def faces_against_normals(mesh_obj):
     """Version 1.0 also imported faces inside out. New meshes and new imports have them the right way."""
     if "mdn_meshFlag" in mesh_obj:
@@ -35,90 +41,36 @@ def faces_against_normals(mesh_obj):
     agreement = np.sign((faces.reshape(-1, 3) * get_corner_normals(mesh)[starts]).sum(1))
     return agreement.sum() < 0
 
-def get_vertex_weights(vertex, vertex_groups, bone_name_to_idx):
-    weights = []
-    
-    for group in vertex.groups:
-        group_name = vertex_groups[group.group].name
-        if group_name.startswith('MeshGroup_'):
-            continue
-            
-        weight = group.weight
-        if weight > 0:
-            if not group_name in bone_name_to_idx:
-                print(f"Warning: unable to find bone {group_name}")
-                continue
-            bone_idx = bone_name_to_idx[group_name]
-            weights.append((bone_idx, weight))
-
-    weights.sort(key=lambda x: x[1], reverse=True)
-    weights = weights[:4]
-    
+def get_vertex_weights(vertex, group_bones):
+    """Up to four (bone number, weight as byte), in Blender's order. The bytes add up to 255."""
+    weights = [(group_bones[g.group], g.weight) for g in vertex.groups if g.group in group_bones]
+    if len(weights) > 4:
+        weights = sorted(weights, key=lambda x: x[1], reverse=True)[:4]
     total_weight = sum(w for _, w in weights)
-    if total_weight > 0:
-        weights = [(idx, w/total_weight) for idx, w in weights]
-    
-    while len(weights) < 4:
-        pad_idx = weights[0][0] if weights else 0
-        weights.append((pad_idx, 0.0))
-        
-    final_weights = [w for _, w in weights]
-    final_indices = [i for i, _ in weights]
-    
-    return final_weights, final_indices
+    if not total_weight:
+        return []
 
-def create_skin_data(mesh_obj, bone_name_to_idx, max_bones=32):
-    skin = MDN_Skin()
-    skin.influences = 4
-    skin.nullBytes = 0
-    
-    skinned_names = mesh_obj.get("skinned_bones", [])
+    values = [int(w / total_weight * 255 + 0.5) for _, w in weights]
+    values[values.index(max(values))] += 255 - sum(values)
+    return [(bone, value) for (bone, _), value in zip(weights, values)]
 
-    bone_indices = set()
-    for vg_name in skinned_names:
-        vg = mesh_obj.vertex_groups.get(vg_name)
-        if vg:
-            bone_idx = bone_name_to_idx[vg.name]
-            bone_indices.add(bone_idx)
-    
-    bone_indices = sorted(list(bone_indices))
-    skin.count = len(bone_indices)
-    
-    skin.boneId = [0] * max_bones
-    for i, bone_idx in enumerate(bone_indices):
-        if i < max_bones:
-            skin.boneId[i] = bone_idx
-    
-    return skin
+class SkinTable:
+    """The lists of bones that meshes use. Meshes with the same bones share one."""
+    MAX_BONES = 32
 
-def calculate_skin_indices(meshes, bone_name_to_idx):
-    skin_lookup = {}
-    skins = []
-    
-    for mesh_obj in meshes:
-        bone_groups = []
-        skinnable_names = mesh_obj.get("skinned_bones", [])
+    def __init__(self):
+        self.skins = []
+        self.lookup = {}
 
-        for vg_name in skinnable_names:
-            vg = mesh_obj.vertex_groups.get(vg_name)
-            if vg:
-                bone_groups.append(vg)
-
-        if not bone_groups:
-            mesh_obj["mdn_skin_index"] = 0
-            continue
-            
-        vgroup_names = tuple(sorted(vg.name for vg in bone_groups))
-
-        if vgroup_names in skin_lookup:
-            mesh_obj["mdn_skin_index"] = skin_lookup[vgroup_names]
-        else:
-            skin = create_skin_data(mesh_obj, bone_name_to_idx)
-            skin_lookup[vgroup_names] = len(skins)
-            mesh_obj["mdn_skin_index"] = len(skins)
-            skins.append(skin)
-
-    return skins
+    def add(self, bones, influences):
+        if len(bones) > self.MAX_BONES:
+            raise ValueError(f"A mesh uses {len(bones)} bones. The game allows {self.MAX_BONES}, split the mesh.")
+        key = (tuple(bones), influences)
+        if key not in self.lookup:
+            self.lookup[key] = len(self.skins)
+            self.skins.append(MDN_Skin(influences=influences, count=len(bones),
+                                       boneId=list(bones) + [0] * (self.MAX_BONES - len(bones))))
+        return self.lookup[key]
 
 def write_skins(writer, skins):
     writer.pad_to_alignment(16)
@@ -149,27 +101,10 @@ def collect_bones(armature_obj):
         mdn_bone.pad = 0
        
         head = blender_to_game(armature_obj.matrix_world @ bone.head_local)
-        tail = blender_to_game(armature_obj.matrix_world @ bone.tail_local)
-       
         mdn_bone.worldPos = [head.x, head.y, head.z, 1.0]
-        mdn_bone.parentPos = [tail.x, tail.y, tail.z, 1.0]
-       
-        padding = 0.1
-        min_bounds = [
-            min(head.x, tail.x) - padding,
-            min(head.y, tail.y) - padding,
-            min(head.z, tail.z) - padding,
-            1.0
-        ]
-        max_bounds = [
-            max(head.x, tail.x) + padding,
-            max(head.y, tail.y) + padding,
-            max(head.z, tail.z) + padding,
-            1.0
-        ]
-       
-        mdn_bone.min = min_bounds
-        mdn_bone.max = max_bounds
+        mdn_bone.parentPos = list(mdn_bone.worldPos)
+        mdn_bone.max = [0.0, 0.0, 0.0, 1.0]     # set by set_bone_bounds, stays like this without vertices
+        mdn_bone.min = [0.0, 0.0, 0.0, 1.0]
        
         bones.append(mdn_bone)
         bone_name_to_idx[bone.name] = bone["bone_table_index"]
@@ -181,14 +116,18 @@ def collect_bones(armature_obj):
             parent_idx = bone_name_to_idx[bone.parent.name]
             bones[idx].parent = parent_idx
            
-            parent_world_pos = blender_to_game(armature_obj.matrix_world @ bone.parent.head_local)
+            parent_pos = blender_to_game(armature_obj.matrix_world @ bone.parent.head_local)
             bones[idx].parentPos = [
-                parent_world_pos.x,
-                parent_world_pos.y,
-                parent_world_pos.z,
+                bones[idx].worldPos[0] - parent_pos.x,
+                bones[idx].worldPos[1] - parent_pos.y,
+                bones[idx].worldPos[2] - parent_pos.z,
                 1.0
             ]
     
+    for idx, bone in enumerate(armature_obj.data.bones):
+        if "mdn_localPosition" in bone:
+            bones[idx].parentPos = [*bone["mdn_localPosition"], 1.0]
+
     bones.sort(key=lambda x: bone_to_idx[x.strcode])
 
     return bones, bone_name_to_idx
@@ -391,7 +330,7 @@ def get_corner_tangents(mesh):
 class MeshData:
     """A Blender mesh the way the game stores it: one position, normal, color and set of UVs for each vertex."""
 
-    def __init__(self, mesh_obj, bone_name_to_idx):
+    def __init__(self, mesh_obj, bone_name_to_idx, skin_table):
         mesh = mesh_obj.data
         mesh.calc_loop_triangles()
         corner_count = len(mesh.loops)
@@ -464,7 +403,7 @@ class MeshData:
             np.add.at(total, corner_to_vertex, tangents.astype(np.float64))
             self.tangents = blender_to_game_array(normalize_rows(total).astype(np.float32))
 
-        self.set_weights(mesh_obj, bone_name_to_idx)
+        self.set_weights(mesh_obj, bone_name_to_idx, skin_table)
         self.set_faces(mesh_obj, corner_to_vertex, np.linalg.det(matrix[:3, :3]) < 0)
 
         self.min = [0.0] * 3
@@ -473,17 +412,35 @@ class MeshData:
             self.min = self.positions.min(0).tolist()
             self.max = self.positions.max(0).tolist()
 
-    def set_weights(self, mesh_obj, bone_name_to_idx):
+    def set_weights(self, mesh_obj, bone_name_to_idx, skin_table):
         self.weights = None
         self.bones = None
-        vertices = mesh_obj.data.vertices
-        if not mesh_obj.vertex_groups or not any(vertex.groups for vertex in vertices):
+        self.skin = 0
+        self.skin_bones = []
+        group_bones = {group.index: bone_name_to_idx[group.name]
+                       for group in mesh_obj.vertex_groups if group.name in bone_name_to_idx}
+        if not group_bones:
             return
 
-        weights = [get_vertex_weights(vertices[i], mesh_obj.vertex_groups, bone_name_to_idx)
-                   for i in self.source_vertices.tolist()]
-        self.weights = (np.array([values for values, _ in weights]) * 255).astype(np.uint8)
-        self.bones = np.array([indices for _, indices in weights], dtype=np.uint8)
+        vertices = mesh_obj.data.vertices
+        weights = [get_vertex_weights(vertices[i], group_bones) for i in self.source_vertices.tolist()]
+        # The list of the imported file, and bones that were added since
+        skin_bones = [bone_name_to_idx[name] for name in mesh_obj.get("skinned_bones", []) if name in bone_name_to_idx]
+        skin_bones += sorted({bone for vertex in weights for bone, _ in vertex}.difference(skin_bones))
+        places = {bone: i for i, bone in enumerate(skin_bones)}
+        if is_old_import(mesh_obj):
+            places = {bone: bone for bone in range(256)}
+
+        self.weights = np.zeros((self.count, 4), dtype=np.uint8)
+        self.bones = np.zeros((self.count, 4), dtype=np.uint8)
+        self.listed = np.zeros((self.count, 4), dtype=bool)     # also with a weight of 0
+        for i, vertex in enumerate(weights):
+            for k, (bone, value) in enumerate(vertex or [(skin_bones[0], 255)]):
+                self.weights[i, k] = value
+                self.bones[i, k] = places[bone]
+                self.listed[i, k] = True
+        self.skin_bones = skin_bones
+        self.skin = skin_table.add(skin_bones, int((self.weights > 0).sum(1).max(initial=1)))
 
     def set_faces(self, mesh_obj, corner_to_vertex, mirrored):
         """self.faces: (material slot, rows of three vertices), in the order of the slots"""
@@ -544,6 +501,34 @@ class MeshData:
             rows[:, position:position + stored.shape[1]] = stored
         return rows.tobytes()
 
+def get_reach(bones):
+    """How far from the origin a vertex can get, however the bones turn: the distances from bone to bone
+    and then to the farthest corner of the box of the last one."""
+    chains = {}
+    def chain(index):
+        if index not in chains:
+            bone = bones[index]
+            chains[index] = math.hypot(*bone.parentPos[:3]) + (chain(bone.parent) if bone.parent < len(bones) else 0.0)
+        return chains[index]
+
+    return max(chain(i) + math.hypot(*[max(abs(a), abs(b)) for a, b in zip(bone.min[:3], bone.max[:3])])
+               for i, bone in enumerate(bones))
+
+def set_bone_bounds(bones, mesh_data):
+    """The box around the vertices that a bone moves"""
+    boxes = {}
+    for data in mesh_data:
+        if data.weights is None:
+            continue
+        for place, bone in enumerate(data.skin_bones):
+            moved = ((data.bones == place) & data.listed).any(1)
+            if moved.any():
+                boxes.setdefault(bone, []).append(data.positions[moved])
+    for bone, positions in boxes.items():
+        positions = np.concatenate(positions)
+        bones[bone].max = positions.max(0).tolist() + [1.0]
+        bones[bone].min = positions.min(0).tolist() + [1.0]
+
 def natural_order(obj):
     """MDN_Mesh_2 before MDN_Mesh_10"""
     return [int(part) if part.isdigit() else part for part in re.split(r'(\d+)', obj.name)]
@@ -594,15 +579,17 @@ class ExportMDN(Operator, ExportHelper):
 
         bones, bone_name_to_idx = collect_bones(armature_obj) if armature_obj else ([], {})
         groups, mesh_to_group = collect_groups(meshes, armature_obj)
-        mesh_data = [MeshData(mesh_obj, bone_name_to_idx) for mesh_obj in meshes]
-
-        skins = []
-        if bones:
-            skins = calculate_skin_indices(meshes, bone_name_to_idx)
+        skin_table = SkinTable()
+        mesh_data = [MeshData(mesh_obj, bone_name_to_idx, skin_table) for mesh_obj in meshes]
+        skins = skin_table.skins
+        set_bone_bounds(bones, mesh_data)
 
         filled = [data for data in mesh_data if data.count]
         bounds_min = [min((data.min[i] for data in filled), default=0.0) for i in range(3)]
         bounds_max = [max((data.max[i] for data in filled), default=0.0) for i in range(3)]
+        if bones:
+            reach = get_reach(bones)
+            bounds_min, bounds_max = [-reach] * 3, [reach] * 3
 
         material_table = MaterialTable(meshes)
         faces = []
@@ -664,7 +651,7 @@ class ExportMDN(Operator, ExportHelper):
                 numFaceIdx=len(data.faces),
                 faceIdx=first_faces[mesh_idx],
                 vertexDefIdx=mesh_idx,
-                skinIdx=mesh_obj.get("mdn_skin_index", 0),
+                skinIdx=data.skin,
                 numVertex=data.count,
                 pad=0,
                 max=data.max + [1.0],
@@ -705,11 +692,8 @@ class ExportMDN(Operator, ExportHelper):
         
         # 8. Write skins
         writer.pad_to_alignment(16)
-        if bones:
-            header.skinOffset = write_skins(writer, skins)
-            header.numSkin = len(skins)
-        else:
-            header.numSkin = 0
+        header.skinOffset = write_skins(writer, skins)
+        header.numSkin = len(skins)
         
         # 9. Write vertex buffer
         writer.pad_to_alignment(16)
