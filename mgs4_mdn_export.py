@@ -1,8 +1,8 @@
 import os
 import re
 import bpy
-import bmesh
 import mathutils
+import numpy as np
 from bpy_extras.io_utils import ExportHelper
 from bpy.props import StringProperty, BoolProperty
 from bpy.types import Operator
@@ -22,31 +22,6 @@ MODEL_EXPORT_SCALE = 1.0
 
 def blender_to_game(vector):
     return mathutils.Vector((vector.x, vector.z, -vector.y))
-
-def write_face_buffer(writer, mesh_obj):
-    if not mesh_obj.data.loop_triangles:
-        mesh_obj.data.calc_loop_triangles()
-        
-    start_offset = writer.offset
-    mesh = mesh_obj.data
-    total_size = 0
-    
-    material_groups = {}
-    for tri in mesh.loop_triangles:
-        mat_idx = tri.material_index
-        if mat_idx not in material_groups:
-            material_groups[mat_idx] = []
-        material_groups[mat_idx].append(tri)
-    
-    for mat_idx, triangles in material_groups.items():
-        for tri in triangles:
-            writer.write_uint16(tri.vertices[0])
-            writer.write_uint16(tri.vertices[1])
-            writer.write_uint16(tri.vertices[2])
-
-        total_size += len(triangles) * 6
-    
-    return total_size
 
 def get_vertex_weights(vertex, vertex_groups, bone_name_to_idx):
     weights = []
@@ -253,61 +228,6 @@ def collect_groups(meshes, armature_obj=None):
     
     return groups, mesh_to_group
 
-def get_mesh_bounds(mesh_obj):
-    bounds_min = [float('inf')] * 3
-    bounds_max = [float('-inf')] * 3
-    
-    unit_scale = bpy.context.scene.unit_settings.scale_length
-    game_scale = MODEL_EXPORT_SCALE * unit_scale
-    
-    for vertex in mesh_obj.data.vertices:
-        world_pos = mesh_obj.matrix_world @ vertex.co
-        game_pos = blender_to_game(world_pos) * game_scale
-        game_co = (game_pos.x, game_pos.y, game_pos.z)
-        
-        for i in range(3):
-            bounds_min[i] = min(bounds_min[i], game_co[i])
-            bounds_max[i] = max(bounds_max[i], game_co[i])
-        
-    return bounds_min, bounds_max
-
-def calculate_world_bounds(meshes):
-    bounds_min = [float('inf')] * 3
-    bounds_max = [float('-inf')] * 3
-    
-    for mesh_obj in meshes:
-        mesh_min, mesh_max = get_mesh_bounds(mesh_obj)
-        for i in range(3):
-            bounds_min[i] = min(bounds_min[i], mesh_min[i])
-            bounds_max[i] = max(bounds_max[i], mesh_max[i])
-        
-    return bounds_min, bounds_max
-
-def calculate_vertex_offset(previous_meshes):
-    offset = 0
-
-    for mesh_obj in previous_meshes:
-        definition_bytes, position_bytes, vertex_stride = create_vertex_definition(mesh_obj)
-        num_vertices = len(mesh_obj.data.vertices)
-        vertex_size = num_vertices * vertex_stride
-        vertex_size = (vertex_size + 15) & ~15
-        offset += vertex_size
-
-    return offset
-
-def calculate_face_counts(mesh_obj):
-    if not mesh_obj.data.loop_triangles:
-        mesh_obj.data.calc_loop_triangles()
-    
-    material_counts = {}
-    for tri in mesh_obj.data.loop_triangles:
-        mat_idx = tri.material_index
-        if mat_idx not in material_counts:
-            material_counts[mat_idx] = 0
-        material_counts[mat_idx] += 1
-    
-    return [(mat_idx, count * 3) for mat_idx, count in material_counts.items()]
-
 def get_material_textures(material):
     """The hash of the texture in each slot, None for an empty one."""
     slots = [material.get(prop) for _, prop in TEXTURE_SLOTS]
@@ -425,260 +345,189 @@ def create_default_material(material):
     
     return mdn_material
 
-def to_dec(a: int, b: int, c: int) -> int:
-    return ((c & 0x3FF) << 22) | ((b & 0x7FF) << 11) | (a & 0x7FF)
+def get_corner_normals(mesh):
+    """One normal for each corner, exactly as Blender keeps it"""
+    corner_vertices = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get('vertex_index', corner_vertices)
 
-def normalize_and_compress_vector(vector):
-    if vector.length > 0:
-        vector = vector.normalized()
-    
-    nx = int(vector.x * 1023.0)
-    ny = int(vector.y * 1023.0)
-    nz = int(vector.z * 511.0)
-    
-    nx = max(-1023, min(1023, nx))
-    ny = max(-1023, min(1023, ny))
-    nz = max(-511, min(511, nz))
-    
-    packed = to_dec(nx, ny, nz)
-    return packed
+    custom = mesh.attributes.get("custom_normal")
+    if custom and custom.data_type == 'FLOAT_VECTOR' and custom.domain in {'POINT', 'CORNER'}:
+        normals = np.empty(len(custom.data) * 3, dtype=np.float32)
+        custom.data.foreach_get('vector', normals)
+        normals = normals.reshape(-1, 3)
+        return normals[corner_vertices] if custom.domain == 'POINT' else normals
 
-def create_vertex_definition(mesh_obj):
-    definition = []
-    position = []
-    current_offset = 0
-    mesh = mesh_obj.data
+    normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
+    mesh.corner_normals.foreach_get('vector', normals)
+    return normals.reshape(-1, 3)
 
-    # 1. Position
-    definition.append(MDN_DataType.FLOAT << 4 | MDN_Definition.POSITION)
-    position.append(current_offset)
-    current_offset += 12
-
-    # 2. Weight
-    if mesh_obj.vertex_groups and any(v.groups for v in mesh.vertices):
-        definition.append(MDN_DataType.UBYTE << 4 | MDN_Definition.WEIGHT)
-        position.append(current_offset)
-        current_offset += 4
-
-    # 3. Normal
-    definition.append(MDN_DataType.FLOAT_COMPRESSED << 4 | MDN_Definition.NORMAL)
-    position.append(current_offset)
-    current_offset += 4
-
-    # 4. Vertex Colors
-    if mesh.vertex_colors:
-        definition.append(MDN_DataType.UBYTE << 4 | MDN_Definition.COLOR)
-        position.append(current_offset)
-        current_offset += 4
-        
-    # 5. BoneIdx
-    if mesh_obj.vertex_groups and any(v.groups for v in mesh.vertices):
-        definition.append(MDN_DataType.BYTE << 4 | MDN_Definition.BONEIDX)
-        position.append(current_offset)
-        current_offset += 4
-
-    # 6. Tangent
-    if mesh.uv_layers:
-        definition.append(MDN_DataType.FLOAT_COMPRESSED << 4 | MDN_Definition.TANGENT)
-        position.append(current_offset)
-        current_offset += 4
-
-    # 7. UV Layers (up to 6 channels)
-    if mesh.uv_layers:
-        # Ensure alignment for UV data
-        current_offset = (current_offset + 3) & ~3
-
-        for i in range(min(len(mesh.uv_layers), 6)):  # Maximum of 6 UV channels
-            definition.append(MDN_DataType.HALFFLOAT << 4 | (MDN_Definition.TEXTURE00 + i))
-            position.append(current_offset)
-            current_offset += 4  # Each UV pair is 2 half-floats = 4 bytes
-
-    # Pad out the definition and positions to 16 entries each.
-    while len(definition) < 16:
-        definition.append(0)
-    while len(position) < 16:
-        position.append(0)
-
-    stride = (current_offset + 3) & ~3
-    return definition, position, stride
-
-def calculate_tangents(mesh_obj):
-    mesh = mesh_obj.data
-    if mesh.uv_layers:
+def get_corner_tangents(mesh):
+    """(tangent of each corner, side of its mirrored texture)"""
+    count = len(mesh.loops)
+    side = np.zeros(count, dtype=np.float32)
+    tangents = np.zeros((count, 3), dtype=np.float32)
+    try:
         mesh.calc_tangents()
-    else:
-        return {}
-    
-    vertex_tangents = {}
-    vertex_counts = {}
+    except RuntimeError as error:       # faces with more than four corners
+        print(f"Warning: no tangents for {mesh.name}: {error}")
+        return tangents, side
+    mesh.loops.foreach_get('tangent', tangents.ravel())
+    mesh.loops.foreach_get('bitangent_sign', side)
+    mesh.free_tangents()
+    return tangents, side
 
-    for poly in mesh.polygons:
-        for loop_idx in poly.loop_indices:
-            vertex_idx = mesh.loops[loop_idx].vertex_index
-            tangent = mesh.loops[loop_idx].tangent
+class MeshData:
+    """A Blender mesh the way the game stores it: one position, normal, color and set of UVs for each vertex."""
 
-            if vertex_idx not in vertex_tangents:
-                vertex_tangents[vertex_idx] = mathutils.Vector((0, 0, 0))
-                vertex_counts[vertex_idx] = 0
+    def __init__(self, mesh_obj, bone_name_to_idx):
+        mesh = mesh_obj.data
+        mesh.calc_loop_triangles()
+        corner_count = len(mesh.loops)
+        corner_vertices = np.empty(corner_count, dtype=np.int32)
+        mesh.loops.foreach_get('vertex_index', corner_vertices)
 
-            vertex_tangents[vertex_idx] += tangent
-            vertex_counts[vertex_idx] += 1
+        positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get('co', positions)
+        positions = positions.reshape(-1, 3)
+        normals = get_corner_normals(mesh)
+        tangents, side = None, None
+        if mesh.uv_layers:
+            tangents, side = get_corner_tangents(mesh)
 
-    final_tangents = {}
-    for vertex_idx, tangent_sum in vertex_tangents.items():
-        count = vertex_counts[vertex_idx]
-        if count > 0:
-            avg_tangent = tangent_sum / count
-            if avg_tangent.length > 0:
-                avg_tangent.normalize()
-            final_tangents[vertex_idx] = avg_tangent
+        # Untouched numbers stay exactly as they are
+        matrix = np.array(mesh_obj.matrix_world, dtype=np.float64)
+        if not np.array_equal(matrix, np.eye(4)):
+            turn = matrix[:3, :3]
+            positions = (positions @ turn.T + matrix[:3, 3]).astype(np.float32)
+            normals = normalize_rows(normals @ np.linalg.inv(turn)).astype(np.float32)
+            if tangents is not None:
+                tangents = normalize_rows(tangents @ turn.T).astype(np.float32)
+        scale = MODEL_EXPORT_SCALE * bpy.context.scene.unit_settings.scale_length
+        if scale != 1.0:
+            positions = positions * np.float32(scale)
 
-    return final_tangents
+        uvs = []
+        for uv_layer in mesh.uv_layers[:6]:
+            uv = np.empty(corner_count * 2, dtype=np.float32)
+            uv_layer.data.foreach_get('uv', uv)
+            uv = uv.reshape(-1, 2) * np.array([1, -1], dtype=np.float32)
+            uvs.append(np.clip(uv, -65504, 65504).astype(np.float16))
 
-def calculate_normals(mesh_obj):
-    mesh = mesh_obj.data
+        colors = None
+        color_layer = mesh.color_attributes.get("Col") or mesh.color_attributes.active_color
+        if color_layer and color_layer.domain in {'POINT', 'CORNER'}:
+            colors = np.empty(len(color_layer.data) * 4, dtype=np.float32)
+            color_layer.data.foreach_get('color_srgb', colors)
+            colors = np.rint(np.clip(colors.reshape(-1, 4), 0, 1) * 255).astype(np.uint8)
+            if color_layer.domain == 'POINT':
+                colors = colors[corner_vertices]
 
-    loop_normals = [0.0] * (len(mesh.loops) * 3)
-    mesh.loops.foreach_get("normal", loop_normals)
+        # Corners become one vertex where everything is the same. The order of Blender's vertices stays.
+        parts = [corner_vertices.astype('>u4').reshape(-1, 1), normals + 0.0] + [uv + np.float16(0) for uv in uvs]
+        if colors is not None:
+            parts.append(colors)
+        if side is not None:
+            parts.append(side.reshape(-1, 1))
+        rows = np.concatenate([np.frombuffer(part.tobytes(), np.uint8).reshape(corner_count, part.shape[1] * part.itemsize)
+                               for part in parts], 1)
+        _, first, corner_to_vertex = np.unique(
+            np.ascontiguousarray(rows).view(f'V{rows.shape[1]}').ravel(), return_index=True, return_inverse=True)
+        order = np.lexsort((first, corner_vertices[first]))
+        place = np.empty(len(order), dtype=np.int64)
+        place[order] = np.arange(len(order))
+        corner_to_vertex = place[corner_to_vertex.ravel()]
+        first = first[order]
+        if len(first) > 0xFFFF:
+            raise ValueError(f"{mesh_obj.name} has {len(first)} vertices. The game allows 65535, split the mesh.")
 
-    vertex_normal_sums = {}
-    vertex_normal_counts = {}
-    for poly in mesh.polygons:
-        for loop_idx, vertex_idx in zip(poly.loop_indices, poly.vertices):
-            i = loop_idx * 3
-            normal = mathutils.Vector((
-                loop_normals[i],
-                loop_normals[i + 1],
-                loop_normals[i + 2]
-            ))
-            if vertex_idx not in vertex_normal_sums:
-                vertex_normal_sums[vertex_idx] = mathutils.Vector((0, 0, 0))
-                vertex_normal_counts[vertex_idx] = 0
-            vertex_normal_sums[vertex_idx] += normal
-            vertex_normal_counts[vertex_idx] += 1
+        self.count = len(first)
+        self.source_vertices = corner_vertices[first]
+        self.positions = blender_to_game_array(positions[self.source_vertices])
+        self.normals = blender_to_game_array(normals[first])
+        self.colors = None if colors is None else colors[first]
+        self.uvs = [uv[first] for uv in uvs]
+        self.tangents = None
+        if tangents is not None:
+            total = np.zeros((self.count, 3))
+            np.add.at(total, corner_to_vertex, tangents.astype(np.float64))
+            self.tangents = blender_to_game_array(normalize_rows(total).astype(np.float32))
 
-    vertex_normals = {}
-    for vertex_idx, sum_normal in vertex_normal_sums.items():
-        count = vertex_normal_counts[vertex_idx]
-        avg_normal = sum_normal / count
-        if avg_normal.length > 0:
-            avg_normal.normalize()
-        vertex_normals[vertex_idx] = avg_normal
+        self.set_weights(mesh_obj, bone_name_to_idx)
+        self.set_faces(mesh_obj, corner_to_vertex)
 
-    return vertex_normals
+        self.min = [0.0] * 3
+        self.max = [0.0] * 3
+        if self.count:
+            self.min = self.positions.min(0).tolist()
+            self.max = self.positions.max(0).tolist()
 
-def write_vertex_data(writer, mesh_obj, vertex_def, bone_name_to_idx):
-    definition_bytes, position_bytes, stride = vertex_def
-    base_offset = writer.offset
-    mesh = mesh_obj.data
+    def set_weights(self, mesh_obj, bone_name_to_idx):
+        self.weights = None
+        self.bones = None
+        vertices = mesh_obj.data.vertices
+        if not mesh_obj.vertex_groups or not any(vertex.groups for vertex in vertices):
+            return
 
-    unit_scale = bpy.context.scene.unit_settings.scale_length
-    game_scale = MODEL_EXPORT_SCALE * unit_scale
+        weights = [get_vertex_weights(vertices[i], mesh_obj.vertex_groups, bone_name_to_idx)
+                   for i in self.source_vertices.tolist()]
+        self.weights = (np.array([values for values, _ in weights]) * 255).astype(np.uint8)
+        self.bones = np.array([indices for _, indices in weights], dtype=np.uint8)
 
-    vertex_tangents = calculate_tangents(mesh_obj)
-    vertex_normals = calculate_normals(mesh_obj)
-    normal_matrix = mesh_obj.matrix_world.to_3x3().inverted_safe().transposed()
-    tangent_matrix = mesh_obj.matrix_world.to_3x3()
+    def set_faces(self, mesh_obj, corner_to_vertex):
+        """self.faces: (material slot, rows of three vertices), in the order of the slots"""
+        mesh = mesh_obj.data
+        count = len(mesh.loop_triangles)
+        corners = np.empty(count * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get('loops', corners)
+        slots = np.empty(count, dtype=np.int32)
+        mesh.loop_triangles.foreach_get('material_index', slots)
+        triangles = corner_to_vertex[corners].reshape(-1, 3)
 
-    vertex_colors = {}
-    if mesh.vertex_colors:
-        color_layer = mesh.vertex_colors.active
-        for poly in mesh.polygons:
-            for loop_idx, vertex_idx in zip(poly.loop_indices, poly.vertices):
-                if vertex_idx not in vertex_colors:
-                    vertex_colors[vertex_idx] = color_layer.data[loop_idx].color
+        self.faces = [(slot, triangles[slots == slot]) for slot in np.unique(slots).tolist()]
 
-    vertex_uvs = {}
-    if mesh.uv_layers:
-        for uv_layer in mesh.uv_layers:
-            for loop in mesh.loops:
-                vertex_idx = loop.vertex_index
-                if vertex_idx not in vertex_uvs:
-                    vertex_uvs[vertex_idx] = {}
-                uv_data = uv_layer.data[loop.index].uv
-                vertex_uvs[vertex_idx][uv_layer.name] = (uv_data[0], uv_data[1])
+    def vertex_definition(self, offset):
+        elements = [(MDN_Definition.POSITION, MDN_DataType.FLOAT, self.positions)]
+        if self.weights is not None:
+            elements.append((MDN_Definition.WEIGHT, MDN_DataType.UBYTE, self.weights))
+        elements.append((MDN_Definition.NORMAL, MDN_DataType.FLOAT_COMPRESSED, pack_normals(self.normals)))
+        if self.colors is not None:
+            elements.append((MDN_Definition.COLOR, MDN_DataType.UBYTE, self.colors))
+        if self.bones is not None:
+            elements.append((MDN_Definition.BONEIDX, MDN_DataType.BYTE, self.bones))
+        for i, uv in enumerate(self.uvs):
+            elements.append((MDN_Definition.TEXTURE00 + i, MDN_DataType.HALFFLOAT, uv))
+        if self.tangents is not None:
+            elements.append((MDN_Definition.TANGENT, MDN_DataType.FLOAT_COMPRESSED, pack_normals(self.tangents)))
 
-    writer.pad_to_alignment(16)
-    end_pos = 0
-
-    for vertex_idx, vertex in enumerate(mesh.vertices):
-        vertex_offset = base_offset + (vertex_idx * stride)
-        
-        weights, bone_indices = get_vertex_weights(vertex, mesh_obj.vertex_groups, bone_name_to_idx) if vertex.groups else (None, None)
-        
-        for def_idx, def_byte in enumerate(definition_bytes):
-            if def_byte == 0:
+        vertex_def = MDN_VertexDefinition(defintionCount=len(elements), stride=12, offset=offset,
+                                          definition=[], position=[])
+        self.elements = []
+        position = 0
+        shared = {}
+        for i, (component, data_type, values) in enumerate(elements):
+            vertex_def.definition[i] = data_type << 4 | component
+            # UV sets that are the same are stored once
+            key = values.tobytes() if data_type == MDN_DataType.HALFFLOAT else None
+            if key is not None and key in shared:
+                vertex_def.position[i] = shared[key]
                 continue
+            vertex_def.position[i] = position
+            if key is not None:
+                shared[key] = position
+            self.elements.append((position, values))
+            position += ELEMENT_SIZE[data_type]
+        vertex_def.stride = position
+        return vertex_def
 
-            component_type = def_byte & 0x0F
-            pos = position_bytes[def_idx]
-            writer.seek(vertex_offset + pos)
-
-            if component_type == MDN_Definition.POSITION:
-                world_vertex = mesh_obj.matrix_world @ vertex.co
-                scaled_vertex = blender_to_game(world_vertex) * game_scale
-                writer.write_vec3(scaled_vertex.x, scaled_vertex.y, scaled_vertex.z)
-
-            elif component_type == MDN_Definition.NORMAL:
-                normal = vertex_normals.get(vertex_idx, mathutils.Vector((0, 0, 1)))
-                normal = blender_to_game(normal_matrix @ normal)
-                writer.write_uint32(normalize_and_compress_vector(normal))
-
-            elif component_type == MDN_Definition.TANGENT:
-                tangent = vertex_tangents.get(vertex_idx, mathutils.Vector((1, 0, 0)))
-                tangent = blender_to_game(tangent_matrix @ tangent)
-                writer.write_uint32(normalize_and_compress_vector(tangent))
-
-            elif component_type == MDN_Definition.COLOR:
-                if vertex_idx in vertex_colors:
-                    color = vertex_colors[vertex_idx]
-                    writer.write_uint8(int(color[0] * 255))
-                    writer.write_uint8(int(color[1] * 255))
-                    writer.write_uint8(int(color[2] * 255))
-                    writer.write_uint8(int(color[3] * 255) if len(color) > 3 else 255)
-                else:
-                    writer.write_uint8(255)
-                    writer.write_uint8(255)
-                    writer.write_uint8(255)
-                    writer.write_uint8(255)
-
-            elif (component_type >= MDN_Definition.TEXTURE00 and
-                  component_type <= MDN_Definition.TEXTURE05):
-                uv_idx = component_type - MDN_Definition.TEXTURE00
-                if uv_idx < len(mesh.uv_layers):
-                    uv_layer = mesh.uv_layers[uv_idx]
-                    if vertex_idx in vertex_uvs and uv_layer.name in vertex_uvs[vertex_idx]:
-                        u, v = vertex_uvs[vertex_idx][uv_layer.name]
-                        writer.write_half_float(u)
-                        writer.write_half_float(-v)
-                    else:
-                        writer.write_half_float(0.0)
-                        writer.write_half_float(0.0)
-                else:
-                    writer.write_half_float(0.0)
-                    writer.write_half_float(0.0)
-
-            elif component_type == MDN_Definition.WEIGHT:
-                if weights:
-                    for weight in weights:
-                        writer.write_uint8(int(weight * 255))
-                else:
-                    for _ in range(4):
-                        writer.write_uint8(0)
-                        
-            elif component_type == MDN_Definition.BONEIDX:
-                if bone_indices:
-                    for idx in bone_indices:
-                        writer.write_int8(idx)
-                else:
-                    for _ in range(4):
-                        writer.write_int8(0)
-
-            if writer.offset > end_pos:
-                end_pos = writer.offset
-
-    writer.seek(end_pos)
-    writer.pad_to_alignment(16)
+    def vertex_bytes(self, vertex_def):
+        if not self.count:
+            return b""
+        rows = np.zeros((self.count, vertex_def.stride), dtype=np.uint8)
+        for position, values in self.elements:
+            stored = values.astype(values.dtype.newbyteorder('>'))
+            stored = np.frombuffer(stored.tobytes(), np.uint8).reshape(self.count, -1)
+            rows[:, position:position + stored.shape[1]] = stored
+        return rows.tobytes()
 
 def natural_order(obj):
     """MDN_Mesh_2 before MDN_Mesh_10"""
@@ -730,42 +579,44 @@ class ExportMDN(Operator, ExportHelper):
 
         bones, bone_name_to_idx = collect_bones(armature_obj) if armature_obj else ([], {})
         groups, mesh_to_group = collect_groups(meshes, armature_obj)
-        bounds_min, bounds_max = calculate_world_bounds(meshes)
+        mesh_data = [MeshData(mesh_obj, bone_name_to_idx) for mesh_obj in meshes]
 
         skins = []
         if bones:
             skins = calculate_skin_indices(meshes, bone_name_to_idx)
+
+        filled = [data for data in mesh_data if data.count]
+        bounds_min = [min((data.min[i] for data in filled), default=0.0) for i in range(3)]
+        bounds_max = [max((data.max[i] for data in filled), default=0.0) for i in range(3)]
 
         material_table = MaterialTable(meshes)
         faces = []
         first_faces = []
         mesh_flags = []
         current_face_offset = 0
-        for mesh_obj in meshes:
+        for mesh_obj, data in zip(meshes, mesh_data):
             first_faces.append(len(faces))
-            for slot, face_count in calculate_face_counts(mesh_obj):
+            for slot, triangles in data.faces:
                 material = mesh_obj.material_slots[slot].material if slot < len(mesh_obj.material_slots) else None
                 face_type = flag_from_property(material, "mdn_faceType", MDN_FaceType.TRIANGLES) if material else 0
                 faces.append(MDN_Face(
                     type=face_type | MDN_FaceType.TRIANGLES,
-                    count=face_count,
+                    count=triangles.size,
                     offset=current_face_offset,
                     matGroup=material_table.index(material),
                     start=0,
-                    size=len(mesh_obj.data.vertices)
+                    size=data.count
                 ))
-                current_face_offset += face_count * 2
+                current_face_offset += triangles.size * 2
             default = default_mesh_flag(mesh_obj, [face.type for face in faces[first_faces[-1]:]], bool(bones))
             mesh_flags.append(flag_from_property(mesh_obj, "mdn_meshFlag", default))
         materials = material_table.materials
         textures = material_table.textures
 
-        basename = os.path.splitext(os.path.basename(filepath))[0]
-
         # Initialize header
         header = MDN_Header()
         header.magic = 0x4D444E20  # 'MDN '
-        header.filename = strcode(basename)
+        header.filename = strcode(os.path.splitext(os.path.basename(filepath))[0])
         header.numBones = len(bones)
         header.numGroups = len(groups)
         header.numMesh = len(meshes)
@@ -791,26 +642,18 @@ class ExportMDN(Operator, ExportHelper):
         # 3. Write mesh data
         writer.pad_to_alignment(16)
         header.meshOffset = writer.get_offset()
-        for mesh_idx, mesh_obj in enumerate(meshes):
-            mesh = mesh_obj.data
-            bounds_min, bounds_max = get_mesh_bounds(mesh_obj)
-
-            material_face_counts = calculate_face_counts(mesh_obj)
-            game_position = blender_to_game(mesh_obj.location) * (
-                MODEL_EXPORT_SCALE * bpy.context.scene.unit_settings.scale_length)
-
+        for mesh_idx, (mesh_obj, data) in enumerate(zip(meshes, mesh_data)):
             mdn_mesh = MDN_Mesh(
                 groupIdx=mesh_to_group.get(mesh_obj, 0),
                 flag=mesh_flags[mesh_idx],
-                numFaceIdx=len(material_face_counts),
+                numFaceIdx=len(data.faces),
                 faceIdx=first_faces[mesh_idx],
-                vertexDefIdx=meshes.index(mesh_obj),
+                vertexDefIdx=mesh_idx,
                 skinIdx=mesh_obj.get("mdn_skin_index", 0),
-                numVertex=len(mesh.vertices),
+                numVertex=data.count,
                 pad=0,
-                max=bounds_max + [1.0],
-                min=bounds_min + [1.0],
-                pos=list(game_position) + [1.0]
+                max=data.max + [1.0],
+                min=data.min + [1.0]
             )
             mdn_mesh.write(writer)
         
@@ -823,17 +666,13 @@ class ExportMDN(Operator, ExportHelper):
         # 5. Write vertex definitions
         writer.pad_to_alignment(16)
         header.vertexDefinitionOffset = writer.get_offset()
-        for mesh_obj in meshes:
-            definition_bytes, position_bytes, stride = create_vertex_definition(mesh_obj)
-            vertex_def = MDN_VertexDefinition(
-                pad=0,
-                defintionCount=sum(1 for x in definition_bytes if x != 0),
-                stride=stride,
-                offset=calculate_vertex_offset(meshes[:meshes.index(mesh_obj)])
-            )
-            vertex_def.definition = definition_bytes
-            vertex_def.position = position_bytes
+        vertex_defs = []
+        vertex_offset = 0
+        for data in mesh_data:
+            vertex_def = data.vertex_definition(vertex_offset)
             vertex_def.write(writer)
+            vertex_defs.append(vertex_def)
+            vertex_offset = (vertex_offset + data.count * vertex_def.stride + 15) & ~15
 
         # 6. Write materials and collect textures
         writer.pad_to_alignment(16)
@@ -860,16 +699,18 @@ class ExportMDN(Operator, ExportHelper):
         # 9. Write vertex buffer
         writer.pad_to_alignment(16)
         header.vertexBufferOffset = writer.get_offset()
-        for mesh_obj in meshes:
-            write_vertex_data(writer, mesh_obj, create_vertex_definition(mesh_obj), bone_name_to_idx)
+        for data, vertex_def in zip(mesh_data, vertex_defs):
+            writer.write_bytes(data.vertex_bytes(vertex_def))
+            writer.pad_to_alignment(16)
         header.vertexBufferSize = writer.get_offset() - header.vertexBufferOffset
         
         # 10. Write face buffer
         writer.pad_to_alignment(16)
         header.faceBufferOffset = writer.get_offset()
 
-        for mesh_obj in meshes:
-            write_face_buffer(writer, mesh_obj)
+        for data in mesh_data:
+            for _, triangles in data.faces:
+                writer.write_bytes(triangles.astype('>u2').tobytes())
 
         writer.pad_to_alignment(16)
         header.faceBufferSize = writer.get_offset() - header.faceBufferOffset
@@ -887,7 +728,11 @@ class ExportMDN(Operator, ExportHelper):
         return {'FINISHED'}
         
     def execute(self, context):
-        return self.write_mdn(context, self.filepath)
+        try:
+            return self.write_mdn(context, self.filepath)
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
 
 def menu_func_export(self, context):
     self.layout.operator(ExportMDN.bl_idname, text="MGS4 Model (.mdn)")
@@ -897,8 +742,8 @@ def register():
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 def unregister():
-    bpy.utils.unregister_class(ExportMDN)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+    bpy.utils.unregister_class(ExportMDN)
 
 if __name__ == "__main__":
     register()

@@ -673,6 +673,16 @@ class MDN_DataType:
     FLOAT_COMPRESSED = 0x0A
     BYTE_COMPRESSED = 0x0B
 
+# Bytes of one vertex element
+ELEMENT_SIZE = {
+    MDN_DataType.FLOAT: 12,
+    MDN_DataType.SHORT: 4,
+    MDN_DataType.HALFFLOAT: 4,
+    MDN_DataType.UBYTE: 4,
+    MDN_DataType.BYTE: 4,
+    MDN_DataType.FLOAT_COMPRESSED: 4,
+}
+
 class MDN_FaceType:
     """How the game draws a group of faces (MDN_Face.type)."""
     DECAL = 0x0010          # wins against the surface it lies on
@@ -709,15 +719,30 @@ def flag_from_property(owner, name, default):
         return default
     return int(value, 16) if isinstance(value, str) else int(value) & 0xFFFFFFFF
 
+def blender_to_game_array(v):
+    return np.stack([v[:, 0], v[:, 2], -v[:, 1]], 1)
+
+def normalize_rows(v):
+    length = np.linalg.norm(v, axis=1)
+    return v / np.where(length > 0, length, 1)[:, None]
+
 PACKED_SCALE = np.array([1023.0, 1023.0, 511.0])
 
 def unpack_normals(packed):
     """11:11:10 bit signed vectors (PS3). They are a little longer or shorter than 1, and stay like that:
-    it makes no visible difference."""
+    it makes no visible difference, and pack_normals finds the same bits again."""
     packed = packed.astype(np.int64)
     parts = np.stack([packed & 0x7FF, (packed >> 11) & 0x7FF, (packed >> 22) & 0x3FF], 1)
     parts -= np.where(parts >= [1024, 1024, 512], [2048, 2048, 1024], 0)
     return (parts / PACKED_SCALE).astype(np.float32)
+
+def pack_normals(vectors):
+    vectors = vectors.astype(np.float64)
+    length = np.linalg.norm(vectors, axis=1)
+    divisor = np.where((np.abs(length - 1) > 0.01) & (length > 0), length, 1)[:, None]
+    parts = np.clip(np.rint(vectors / divisor * PACKED_SCALE), -PACKED_SCALE, PACKED_SCALE).astype(np.int64)
+    packed = ((parts[:, 2] & 0x3FF) << 22) | ((parts[:, 1] & 0x7FF) << 11) | (parts[:, 0] & 0x7FF)
+    return packed.astype(np.uint32)
 
 def read_vertex_elements(data, start, vertex_def, count):
     """{component: rows of numbers} of a mesh. Colors, weights and bone numbers stay bytes."""
