@@ -26,7 +26,7 @@ def strcode_from_name(name):
         else:
             return strcode(name)
     except ValueError:
-        return 0xDEADBEEF
+        return strcode(name)  # a short name that is not hexadecimal
         
 def is_little_endian(data):
     """The native (PC) game stores models in little-endian, the PS3 in big-endian. The header holds the file size."""
