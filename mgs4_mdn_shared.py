@@ -1,5 +1,6 @@
 import struct
 import math
+import numpy as np
 from dataclasses import dataclass
 from typing import List
 
@@ -28,59 +29,11 @@ def strcode_from_name(name):
         return 0xDEADBEEF
         
 def float_to_half(value):
-    packed = struct.pack('f', value)
-    bits = struct.unpack('I', packed)[0]
-    
-    sign = (bits >> 31) & 0x1
-    exponent = (bits >> 23) & 0xff
-    fraction = bits & 0x7fffff
-    
-    if exponent == 0:  # Zero or subnormal
-        return (sign << 15)
-    elif exponent == 0xff:  # Infinity or NaN
-        if fraction == 0:  # Infinity
-            return (sign << 15) | 0x7c00
-        else:  # NaN
-            return (sign << 15) | 0x7c00 | (fraction >> 13)
-    
-    exponent = exponent - 127 + 15
-    
-    if exponent < 0:
-        return sign << 15
-    elif exponent > 31:
-        return (sign << 15) | 0x7c00
-    
-    return (sign << 15) | (exponent << 10) | (fraction >> 13)
+    return struct.unpack('H', struct.pack('e', max(-65504.0, min(65504.0, value))))[0]
 
 def half_to_float(half):
-    sign = (half >> 15) & 0x1
-    exponent = (half >> 10) & 0x1f
-    fraction = half & 0x3ff
-    
-    if exponent == 0:  # Zero or subnormal
-        if fraction == 0:  # Zero
-            packed = sign << 31
-        else:  # Subnormal
-            # Convert to normalized float
-            fraction = fraction << 1
-            while (fraction & 0x400) == 0:
-                fraction = fraction << 1
-                exponent -= 1
-            fraction &= 0x3ff
-            exponent += 1
-            # Convert exponent bias
-            exponent = exponent - 15 + 127
-            packed = (sign << 31) | (exponent << 23) | (fraction << 13)
-    elif exponent == 0x1f:  # Infinity or NaN
-        packed = (sign << 31) | (0xff << 23) | (fraction << 13)
-    else:  # Regular number
-        # Convert exponent bias
-        exponent = exponent - 15 + 127
-        packed = (sign << 31) | (exponent << 23) | (fraction << 13)
-    
-    # Unpack bits to float
-    return struct.unpack('f', struct.pack('I', packed))[0]
-    
+    return struct.unpack('e', struct.pack('H', half))[0]
+
 class BinaryReader:
     def __init__(self, data, little_endian=False):
         self.data = data
@@ -755,3 +708,43 @@ def flag_from_property(owner, name, default):
     if value is None:
         return default
     return int(value, 16) if isinstance(value, str) else int(value) & 0xFFFFFFFF
+
+PACKED_SCALE = np.array([1023.0, 1023.0, 511.0])
+
+def unpack_normals(packed):
+    """11:11:10 bit signed vectors (PS3). They are a little longer or shorter than 1, and stay like that:
+    it makes no visible difference."""
+    packed = packed.astype(np.int64)
+    parts = np.stack([packed & 0x7FF, (packed >> 11) & 0x7FF, (packed >> 22) & 0x3FF], 1)
+    parts -= np.where(parts >= [1024, 1024, 512], [2048, 2048, 1024], 0)
+    return (parts / PACKED_SCALE).astype(np.float32)
+
+def read_vertex_elements(data, start, vertex_def, count):
+    """{component: rows of numbers} of a mesh. Colors, weights and bone numbers stay bytes."""
+    formats = {
+        MDN_DataType.FLOAT: ('>f4', 3),
+        MDN_DataType.SHORT: ('>u2', 2),
+        MDN_DataType.HALFFLOAT: ('>f2', 2),
+        MDN_DataType.UBYTE: ('u1', 4),
+        MDN_DataType.BYTE: ('u1', 4),
+        MDN_DataType.FLOAT_COMPRESSED: ('>u4', 1),
+    }
+    elements = {}
+    for i in range(vertex_def.defintionCount):
+        component = vertex_def.definition[i] & 0x0F
+        data_type = vertex_def.definition[i] >> 4
+        if data_type not in formats:
+            print(f"Warning: unknown vertex element 0x{vertex_def.definition[i]:X}")
+            continue
+        base, width = formats[data_type]
+        layout = np.dtype({'names': ['v'], 'formats': [(base, (width,))],
+                           'offsets': [vertex_def.position[i]], 'itemsize': vertex_def.stride})
+        values = np.frombuffer(data, layout, count, start)['v']
+        if data_type == MDN_DataType.FLOAT_COMPRESSED:
+            values = unpack_normals(values[:, 0])
+        elif data_type == MDN_DataType.SHORT:
+            values = (values / 32767.0).astype(np.float32)
+        elif data_type in (MDN_DataType.FLOAT, MDN_DataType.HALFFLOAT):
+            values = values.astype(np.float32)
+        elements[component] = values
+    return elements

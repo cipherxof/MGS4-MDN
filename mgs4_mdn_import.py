@@ -1,6 +1,6 @@
 import bpy
-import bmesh
 import mathutils
+import numpy as np
 from bpy_extras.io_utils import ImportHelper
 from bpy.props import StringProperty, BoolProperty, EnumProperty
 from bpy.types import Operator
@@ -16,22 +16,6 @@ bl_info = {
     "description": "Import MGS4 MDN format",
     "category": "Import-Export",
 }
-
-def parse_vertex_component(reader, component_type, base_offset, pos):
-    reader.seek(base_offset + pos)
-    type_format = (component_type & 0xF0) >> 4
-    
-    if type_format == MDN_DataType.FLOAT:
-        return reader.read_float()
-    elif type_format == MDN_DataType.SHORT:
-        return reader.read_uint16() / 32767.0
-    elif type_format == MDN_DataType.HALFFLOAT:
-        return reader.read_half_float()
-    elif type_format == MDN_DataType.UBYTE:
-        return reader.read_uint8() / 255.0
-    elif type_format == MDN_DataType.BYTE: 
-        return reader.read_int8() / 127.0
-    return 0.0
 
 def find_texture_file(textures_path, strcode):
     for i in range(4, 9):
@@ -257,170 +241,49 @@ def create_material(material, textures, base_path, index, face_type):
     
     return b_material
 
-def read_vertex_buffer(reader, vertex_def, num_vertices):
-    vertices = []
-    normals = []
-    tangents = []
-    uvs = {f'UV{i}': [] for i in range(8)}
-    bone_weights = []
-    bone_indices = []
-    vertex_colors = []
-    base_offset = reader.offset
+def read_triangles(data, start, face, num_vertices):
+    """Rows of three vertex numbers"""
+    indices = np.frombuffer(data, '>u2', face.count, start).astype(np.int32)
 
-    for v in range(num_vertices):
-        vert_start = base_offset + (v * vertex_def.stride)
-        vertex_data = {'pos': None, 'normal': None, 'tangent': None, 'uv': None, 'weights': None, 'bones': None, 'color': None}
-        
-        for def_idx in range(vertex_def.defintionCount):
-            def_type = vertex_def.definition[def_idx]
-            if def_type == 0:
-                continue
-                
-            component_type = def_type & 0x0F
-            type_format = (def_type & 0xF0) >> 4
-            pos = vertex_def.position[def_idx]
-            
-            try:
-                if component_type == MDN_Definition.POSITION:
-                    x = parse_vertex_component(reader, def_type, vert_start, pos)
-                    y = parse_vertex_component(reader, def_type, vert_start, pos + 4)
-                    z = parse_vertex_component(reader, def_type, vert_start, pos + 8)
-                    vertex_data['pos'] = (x, y, z)
+    triangles = indices[:len(indices) // 3 * 3].reshape(-1, 3)
+    a, b, c = triangles.T
+    usable = (a != b) & (b != c) & (a != c) & (triangles.max(axis=1, initial=0) < num_vertices)
+    if not usable.all():
+        print(f"Warning: left out {np.count_nonzero(~usable)} triangles without an area")
+    return triangles[usable]
 
-                elif component_type == MDN_Definition.NORMAL or component_type == MDN_Definition.TANGENT:
-                    reader.seek(vert_start + pos)
-                    if type_format == MDN_DataType.FLOAT_COMPRESSED:
-                        packed = reader.read_uint32()
+def set_vertex_vectors(mesh, name, vectors):
+    attribute = mesh.attributes.new(name, 'FLOAT_VECTOR', 'POINT')
+    attribute.data.foreach_set('vector', vectors.ravel())
 
-                        nx = ((packed) & 0x7FF)
-                        ny = ((packed >> 11) & 0x7FF)
-                        nz = ((packed >> 22) & 0x3FF)
-                        
-                        x = nx / 1023.0 if nx <= 1023 else (nx - 2048) / 1023.0
-                        y = ny / 1023.0 if ny <= 1023 else (ny - 2048) / 1023.0
-                        z = nz / 511.0 if nz <= 511 else (nz - 1024) / 511.0
-                        
-                        length = math.sqrt(x*x + y*y + z*z)
-                        if length > 0:
-                            x /= length
-                            y /= length
-                            z /= length
+def fill_mesh(mesh, elements, triangles, slots):
+    """triangles: rows of vertex numbers, slots: the material slot of each"""
+    mesh.from_pydata(elements[MDN_Definition.POSITION].tolist(), [], triangles.tolist())
+    mesh.polygons.foreach_set('material_index', slots)
+    mesh.polygons.foreach_set('use_smooth', np.ones(len(triangles), dtype=bool))
+    corners = triangles.ravel()
 
-                        if component_type == MDN_Definition.NORMAL:
-                            vertex_data['normal'] = (x, y, z)
-                        else:
-                            vertex_data['tangent'] = (x, y, z)
+    normals = elements.get(MDN_Definition.NORMAL)
+    if normals is not None:
+        if bpy.app.version >= (4, 5, 0):
+            set_vertex_vectors(mesh, "custom_normal", normals)     # kept exactly
+        else:
+            mesh.normals_split_custom_set_from_vertices(normals.tolist())
 
-                elif component_type == MDN_Definition.COLOR:
-                    reader.seek(vert_start + pos)
-                    r = reader.read_uint8() / 255.0
-                    g = reader.read_uint8() / 255.0
-                    b = reader.read_uint8() / 255.0
-                    a = reader.read_uint8() / 255.0
-                    vertex_data['color'] = (r, g, b, a)
-                    
-                elif component_type in [MDN_Definition.TEXTURE3DS, 
-                                     MDN_Definition.TEXTURE00,
-                                     MDN_Definition.TEXTURE01,
-                                     MDN_Definition.TEXTURE02,
-                                     MDN_Definition.TEXTURE03,
-                                     MDN_Definition.TEXTURE04,
-                                     MDN_Definition.TEXTURE05]:
-                    u = parse_vertex_component(reader, def_type, vert_start, pos)
-                    v = -parse_vertex_component(reader, def_type, vert_start, pos + 2)
-                    
-                    uv_index = 0
-                    if component_type == MDN_Definition.TEXTURE3DS:
-                        uv_index = 0
-                    else:
-                        uv_index = component_type - MDN_Definition.TEXTURE00
-                    
-                    uvs[f'UV{uv_index}'].append((u, v))
-                
-                elif component_type == MDN_Definition.WEIGHT:
-                    weights = [
-                        max(0.0, min(1.0, parse_vertex_component(reader, def_type, vert_start, pos))),
-                        max(0.0, min(1.0, parse_vertex_component(reader, def_type, vert_start, pos + 1))),
-                        max(0.0, min(1.0, parse_vertex_component(reader, def_type, vert_start, pos + 2))),
-                        max(0.0, min(1.0, parse_vertex_component(reader, def_type, vert_start, pos + 3)))
-                    ]
-                    weight_sum = sum(weights)
-                    if weight_sum > 0:
-                        weights = [w / weight_sum for w in weights]
+    for i in range(6):
+        uvs = elements.get(MDN_Definition.TEXTURE00 + i)
+        if uvs is None and i == 0:
+            uvs = elements.get(MDN_Definition.TEXTURE3DS)
+        if uvs is not None:
+            uv_layer = mesh.uv_layers.new(name=f"UV{i}")
+            uv_layer.data.foreach_set('uv', (uvs * np.array([1, -1], dtype=np.float32))[corners].ravel())
 
-                    vertex_data['weights'] = weights
-                    
-                elif component_type == MDN_Definition.BONEIDX:
-                    reader.seek(vert_start + pos)
-                    bones = [
-                        reader.read_uint8(),
-                        reader.read_uint8(),
-                        reader.read_uint8(),
-                        reader.read_uint8()
-                    ]
-                    vertex_data['bones'] = bones
-                    
-            except Exception as e:
-                print(f"Error reading component type 0x{def_type:X} at position 0x{reader.offset:X}")
-                print(f"Error details: {e}")
-                continue
-        
-        if vertex_data['pos']:
-            vertices.append(vertex_data['pos'])
-        if vertex_data['normal']:
-            normals.append(vertex_data['normal'])
-        if vertex_data['tangent']:
-            tangents.append(vertex_data['tangent'])
-        if vertex_data['weights']:
-            bone_weights.extend(vertex_data['weights'])
-        if vertex_data['bones']:
-            bone_indices.extend(vertex_data['bones'])
-        if vertex_data['color']:
-            vertex_colors.append(vertex_data['color'])
+    colors = elements.get(MDN_Definition.COLOR)
+    if colors is not None:
+        color_layer = mesh.color_attributes.new("Col", 'BYTE_COLOR', 'CORNER')
+        color_layer.data.foreach_set('color_srgb', (colors[corners] / 255.0).astype(np.float32).ravel())
 
-    reader.seek(base_offset + (num_vertices * vertex_def.stride))
-    return vertices, normals, tangents, uvs, bone_weights, bone_indices, vertex_colors
-
-def apply_mesh_data(mesh_obj, vertices, normals, tangents, face_indices, use_smooth=True):
-    mesh = mesh_obj.data
-    mesh.from_pydata(vertices, [], face_indices)
     mesh.update()
-    
-    if use_smooth:
-        for poly in mesh.polygons:
-            poly.use_smooth = True
-    
-    if normals and len(normals) == len(vertices):
-        #mesh.use_auto_smooth = True
-        #mesh.auto_smooth_angle = math.radians(180)
-        
-        split_normals = []
-        for poly in mesh.polygons:
-            for loop_idx, vertex_idx in zip(poly.loop_indices, poly.vertices):
-                if vertex_idx < len(normals):
-                    split_normals.append(normals[vertex_idx])
-        
-        mesh.normals_split_custom_set(split_normals)
-    
-    if tangents and len(tangents) == len(vertices):
-        tangent_data = []
-        for t in tangents:
-            tangent_data.extend([t[0], t[1], t[2]])
-
-    mesh.validate()
-    mesh.update()
-
-def read_face_buffer(reader, face):
-    indices = []
-    num_triangles = face.count // 3
-    
-    for i in range(num_triangles):
-        v1 = reader.read_uint16()
-        v2 = reader.read_uint16()
-        v3 = reader.read_uint16()
-        indices.append((v1, v2, v3))
-    
-    return indices
 
 class ImportMDN(Operator, ImportHelper):
     bl_idname = "import_mesh.mdn"
@@ -510,51 +373,25 @@ class ImportMDN(Operator, ImportHelper):
             mesh_obj["mdn_meshFlag"] = f"{mdn_mesh.flag:08X}"
             bpy.context.collection.objects.link(mesh_obj)
             
-            # Read vertex data
             vertex_def = vertex_defs[mdn_mesh.vertexDefIdx]
-            reader.seek(header.vertexBufferOffset + vertex_def.offset)
-            vertices, normals, tangents, uvs, bone_weights, bone_indices, vertex_colors = read_vertex_buffer(
-                reader, vertex_def, mdn_mesh.numVertex)
+            elements = read_vertex_elements(
+                data, header.vertexBufferOffset + vertex_def.offset, vertex_def, mdn_mesh.numVertex)
             
             # Faces of the same material share a slot
-            face_indices = []
-            face_materials = []
+            triangles = []
+            slots = []
             material_slots = {}
             for face in faces[mdn_mesh.faceIdx:mdn_mesh.faceIdx + mdn_mesh.numFaceIdx]:
                 key = (face.matGroup, face.type)
                 if key not in material_slots:
                     material_slots[key] = len(mesh_data.materials)
                     mesh_data.materials.append(get_material(face) if face.matGroup < len(materials) else None)
-                reader.seek(header.faceBufferOffset + face.offset)
-                section_indices = read_face_buffer(reader, face)
-                face_indices.extend(section_indices)
-                face_materials.extend([material_slots[key]] * len(section_indices))
-
-            # Create mesh geometry
-            if vertices and face_indices:
-                apply_mesh_data(mesh_obj, vertices, normals, tangents, face_indices)
-                
-                if face_materials:
-                    for i, mat_idx in enumerate(face_materials):
-                        if i < len(mesh_data.polygons):
-                            mesh_data.polygons[i].material_index = mat_idx
-
-                # Apply UVs
-                for uv_channel, uv_coords in uvs.items():
-                    if uv_coords:
-                        uv_layer = mesh_data.uv_layers.new(name=uv_channel)
-                        for face in mesh_data.polygons:
-                            for vert_idx, loop_idx in zip(face.vertices, face.loop_indices):
-                                if vert_idx < len(uv_coords):
-                                    uv_layer.data[loop_idx].uv = uv_coords[vert_idx]
-                
-                # Apply vertex colors
-                if vertex_colors:
-                    color_layer = mesh_data.vertex_colors.new(name="Col")
-                    for face in mesh_data.polygons:
-                        for vert_idx, loop_idx in zip(face.vertices, face.loop_indices):
-                            if vert_idx < len(vertex_colors):
-                                color_layer.data[loop_idx].color = vertex_colors[vert_idx]
+                triangles.append(read_triangles(
+                    data, header.faceBufferOffset + face.offset, face, mdn_mesh.numVertex))
+                slots += [material_slots[key]] * len(triangles[-1])
+            
+            if triangles and MDN_Definition.POSITION in elements:
+                fill_mesh(mesh_data, elements, np.concatenate(triangles), slots)
             
             # Parent to appropriate group
             if mdn_mesh.groupIdx < len(groups):
@@ -565,8 +402,10 @@ class ImportMDN(Operator, ImportHelper):
                 skin_data = skins[mdn_mesh.skinIdx]
             
             # Set up armature if available
-            if armature_obj and bone_weights and bone_indices:
-                setup_bone_weights(mesh_obj, bone_weights, bone_indices, bones, skin_data)
+            weights = elements.get(MDN_Definition.WEIGHT)
+            bone_indices = elements.get(MDN_Definition.BONEIDX)
+            if armature_obj and weights is not None and bone_indices is not None:
+                setup_bone_weights(mesh_obj, (weights / 255.0).ravel().tolist(), bone_indices.ravel().tolist(), bones, skin_data)
                 modifier = mesh_obj.modifiers.new(name="Armature", type='ARMATURE')
                 modifier.object = armature_obj
             
